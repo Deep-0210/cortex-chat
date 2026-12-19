@@ -730,7 +730,7 @@ export default function ChatWorkspace({ author }) {
             {busy && !ownBusy && <div className="storage-loading" role="status">This response is generating in another tab.</div>}
             <form className="composer" onSubmit={sendPrompt} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(Array.from(event.dataTransfer.files)); }}>
               {files.length > 0 && <div className="attachments">{files.map((file, index) => <AttachmentChip key={index} name={file.name} onRemove={() => setFiles((items) => items.filter((_, i) => i !== index))} />)}</div>}
-              <textarea ref={inputRef} rows={2} placeholder="Message Cortex…" aria-label="Message Cortex" value={prompt} disabled={Boolean(composerDisabled)} onChange={(event) => setPrompt(event.target.value)}
+              <textarea ref={inputRef} rows={2} placeholder="Message Cortex…" aria-label="Message Cortex" value={prompt} disabled={Boolean(chatError) || Boolean(activeId && loadingChat === activeId)} onChange={(event) => setPrompt(event.target.value)}
                 onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!busy) sendPrompt(); } }} />
               <div className="composer-toolbar">
                 <div className="composer-tools">

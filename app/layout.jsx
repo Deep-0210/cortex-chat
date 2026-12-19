@@ -1,32 +1,58 @@
 ﻿import "./globals.css";
+import { Analytics } from "@vercel/analytics/next";
+import { getSiteUrl } from "./site-url.js";
 
 export const metadata = {
-  title: "Cortex — AI Chat",
-  description: "Your everyday AI assistant for questions, ideas, writing, and code, powered by Google Gemini.",
+  metadataBase: new URL(getSiteUrl()),
+  title: "Cortex — Free AI Chat & Terminal CLI",
+  description: "Free AI chat and zero-dependency terminal coding assistant for questions, ideas, writing, and code, powered by Google Gemini.",
   applicationName: "Cortex",
+  keywords: [
+    "Cortex",
+    "Cortex CLI",
+    "free AI chat",
+    "free chat CLI",
+    "free Gemini chat",
+    "free AI coding assistant",
+    "Google Gemini",
+    "terminal AI"
+  ],
+  robots: {
+    index: true,
+    follow: true
+  },
+  manifest: "/manifest.webmanifest",
   openGraph: {
-    title: "Cortex — AI Chat",
-    description: "Explore ideas, write, learn, and work with code using Google Gemini.",
+    title: "Cortex — Free AI Chat & Terminal CLI",
+    description: "Free AI chat and terminal CLI to explore ideas, write, learn, and work with code using Google Gemini.",
     type: "website",
-    siteName: "Cortex"
+    siteName: "Cortex",
+    url: "/"
   },
   twitter: {
     card: "summary",
-    title: "Cortex — AI Chat",
-    description: "Your everyday AI assistant, powered by Google Gemini."
+    title: "Cortex — Free AI Chat & Terminal CLI",
+    description: "Free AI chat and terminal coding assistant, powered by Google Gemini."
   }
 };
 
 export const viewport = {
   width: "device-width",
   initialScale: 1,
-  colorScheme: "dark light"
+  colorScheme: "dark light",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#ffffff" },
+    { media: "(prefers-color-scheme: dark)", color: "#111111" }
+  ]
 };
 
 export default function RootLayout({ children }) {
   return (
     <html lang="en" data-theme="dark" suppressHydrationWarning>
-      <body>{children}</body>
+      <body>
+        {children}
+        <Analytics />
+      </body>
     </html>
   );
 }
