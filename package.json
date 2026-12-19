@@ -1,23 +1,36 @@
 {
   "name": "cortex-cli",
   "version": "1.0.0",
-  "description": "Zero-dependency autonomous terminal AI engineering assistant",
+  "description": "Cortex terminal AI assistant and Gemini-powered Next.js chat",
   "main": "cli.js",
   "engines": {
     "node": ">=18"
   },
   "files": [
     "cli.js",
+    "tui.js",
+    "rotation.js",
+    "context.js",
+    "web-chat.js",
     "project-init.js",
+    "init-prompt.md",
     "CLI_GUIDE.md",
-    ".env.example"
+    ".env.example",
+    "app/",
+    "pages/",
+    "next.config.js",
+    "web-conversations.js"
   ],
   "scripts": {
     "start": "node cli.js",
     "cortex": "node cli.js",
     "cli": "node cli.js",
+    "web": "next dev",
     "doctor": "node cli.js --doctor",
-    "test": "node --test"
+    "test": "node --test",
+    "dev": "next dev",
+    "build": "next build",
+    "web:start": "next start"
   },
   "bin": {
     "cortex": "./cli.js",
@@ -40,5 +53,13 @@
     "openai"
   ],
   "author": "Deep",
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "mongodb": "^6.22.0",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  }
 }

@@ -23,6 +23,8 @@
 
 ## 1. Prerequisites & Quick Setup
 
+For the Next.js browser interface, see the [Web app setup in the README](README.md#web-app-nextjs). CLI commands below continue to use `cli.js` and the root `.env`. The web app uses `.env.local` or Vercel environment variables, and its conversation history is stored in MongoDB independently of CLI project sessions.
+
 ### System Requirements
 - **Node.js**: v18.0.0 or higher (Native `fetch`, `AbortController`, and modern `readline` support).
 - **Operating System**: Windows (PowerShell / Command Prompt / Terminal), macOS, or Linux.
@@ -39,10 +41,10 @@ OPENAI_BASE_URL=http://localhost:3001/v1
 OPENAI_API_KEY=freellmapi-your-api-key-here
 
 # Default Model (e.g. gpt-oss-120b, gemini-3.8-flash, auto)
-OPENAI_MODEL=gpt-oss-120b
+OPENAI_MODEL=auto:fast
 
 # Reasoning Effort (high | medium | low | none | off)
-REASONING_EFFORT=high
+REASONING_EFFORT=low
 
 # Target Working Project Directory (Path to your project workspace)
 # Supports absolute path or relative path from CLI folder (e.g. ./portfolio or ../portfolio)
@@ -53,8 +55,8 @@ WORKING_DIR=./portfolio
 # Max autonomous tool iterations per prompt (default: 100)
 MAX_TURNS=100
 
-# Connection retries for transient network drops (default: 10)
-MAX_RETRIES=10
+# Connection retries for transient network drops (default: 2)
+MAX_RETRIES=2
 ```
 
 ### Project Workspace Resolution Hierarchy
@@ -78,7 +80,7 @@ When you launch `node cli.js` (or `cortex`) for the first time, the CLI automati
 
 ```text
 ╭────────────────────────────────────────────────────────────────────────╮
-│  ● Cortex CLI — Initial Project Setup & Environment Check             │
+│  C>_ Cortex CLI — Initial Project Setup & Environment Check           │
 │  Configuring your engineering workspace and AI context                 │
 ╰────────────────────────────────────────────────────────────────────────╯
 
@@ -132,7 +134,7 @@ node cli.js
 When Cortex CLI starts, it presents a startup banner with your **currently working project name**, directory, git branch, model, and memory status:
 ```text
 ╭──────────────────────────────────────────────────────────────────────────╮
-│  ● Cortex CLI (v1.0.0)                                                   │
+│  C>_ Cortex CLI (v1.0.0)                                                 │
 │  Project: cortex-cli                                                     │
 │  Dir: cortex-cli  |  Git: main  |  Approvals: confirm         │
 │  Model: gpt-oss-120b  |  Effort: high  |  Max Turns: 100                 │
@@ -235,8 +237,8 @@ node cli.js --doctor
 | `--init [--force]` | `--in` | Inspect the selected project and create `cortex.md` | Preserve existing guide |
 | `--scan` | | Deeply inspect project files, update `information.md` & exit | None |
 | `--info` | | Display current project context & architecture summary | None |
-| `--model <name>` | | Specify the LLM model (e.g. `auto`, `gpt-oss-120b`, `gpt-4o`) | `.env` or `auto` |
-| `--effort <level>` | | Reasoning effort (`high`, `medium`, `low`, `none`, `off`) | `high` |
+| `--model <name>` | | Specify the LLM model (e.g. `auto`, `gpt-oss-120b`, `gpt-4o`) | `.env` or `auto:fast` |
+| `--effort <level>` | | Reasoning effort (`high`, `medium`, `low`, `none`, `off`) | `low` |
 | `--max-turns <n>` | `-m <n>` | Maximum tool execution turns allowed per prompt | `100` |
 | `--dir <path>` | | Set the target project directory | Saved project or cwd |
 | `--url <endpoint>` | | Custom base URL for the LLM endpoint | `http://localhost:3001/v1` |
@@ -358,7 +360,10 @@ Type these commands directly inside the interactive prompt:
 | Command | Description |
 | :--- | :--- |
 | `/model [name]` | View or dynamically switch the active LLM model (e.g. `/model gpt-4o`) |
+| `/keys [next\|n]` | View configured API key pool, cooldowns, or switch active account |
 | `/effort <level>` | Set reasoning effort (`high`, `medium`, `low`, `none`, `off`) |
+| `/thinking [on\|off]` | Toggle between compact (`Thought for X.Xs`) and expanded thinking traces |
+| `/steps` | Display the active task progress checklist |
 | `/turns [n]` | View or change tool iteration limit (e.g. `/turns 150`) |
 | `/permissions` | Toggle approval mode between `auto` and `confirm` |
 | `/diff [on\|off]` | Toggle visual colored side-by-side git diffs for file edits |
@@ -455,7 +460,7 @@ The agent autonomously utilizes 8 built-in machine tools:
 Cortex CLI can generate project memory from files it inspects:
 
 ### 1. Project Memory (`cortex.md`)
-- **Created via `/init` or `/in`**: Inspects readable project text files and records detected stack, entry points, scripts, routes, exports, tests, and conventions with source paths. Generated and private paths are skipped; the guide reports scan limits.
+- **Memory generation** — `/init` and `/in` scan the project locally. With an API key, Cortex sends the selected model the bundled `init-prompt.md` and a bounded summary of project evidence, including paths, entry points, dependencies, and script names. The request excludes chat history and tool access. Cortex saves the completed Markdown reply. Without an API key it writes the local scan guide. A provider error leaves an existing file intact.
 - **Target and replacement**: `/init <path>` selects another project. An existing guide is preserved unless you pass `--force`. From a shell, use `node cli.js --dir <path> --init --force`.
 - **Default Memory**: Loaded into the agent's system prompt in new sessions. When present, it takes precedence over `information.md`.
 - **Inspect Anytime**: Run `/memory` to view active project memory.
@@ -479,8 +484,8 @@ The command checks the model list endpoint, reports whether it lists the selecte
 
 ### Connection Retries and Timeouts
 When network disruptions, Wi-Fi drops, or server reloads occur:
-- **Progressive Retries**: Automatically retries up to 10 times by default, with delays from 1.5 to 5 seconds. Set `MAX_RETRIES` in your environment or `.env` to change the limit.
+- **Progressive Retries**: Automatically retries up to twice by default, with delays of 1.5 and 2 seconds. A longer HTTP `Retry-After` takes precedence. If the delay exceeds the remaining request timeout, Cortex reports the API error immediately. Set `MAX_RETRIES` in your environment or `.env` to change the limit.
 - **Chat Timeout**: Set `OPENAI_TIMEOUT_MS` to change the 120,000 ms default for each chat request cycle, including retries and streaming.
-- **Live Terminal Indicators**: Displays real-time progress: `⏳ Connection dropped (<reason>). Retrying (n/10) in <x>s...`.
-- **Fallback to `auto`**: After repeated transient HTTP errors, the CLI tries the provider's `auto` model for that reply. Subsequent prompts start with the selected model.
-- **History Integrity Cleanup**: If an outage persists after 10 attempts, the CLI cleanly pops the un-responded user prompt (`history.pop()`) and returns to the interactive prompt (`╰─❯ `) without crashing or corrupting conversation context.
+- **Live Terminal Indicators**: Displays real-time progress: `⏳ Connection dropped (<reason>). Retrying (n/2) in <x>s...`.
+- **Fallback to `auto`**: With `MAX_RETRIES` set to 3 or more, on the third transient HTTP retry, the CLI tries the provider's `auto` model for that reply. Subsequent prompts start with the selected model.
+- **History Integrity Cleanup**: If an outage persists through the configured retries, the CLI cleanly pops the un-responded user prompt (`history.pop()`) and returns to the interactive prompt (`╰─❯ `) without crashing or corrupting conversation context.

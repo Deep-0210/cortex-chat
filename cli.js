@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * ══════════════════════════════════════════════════════════════
- *  ● Cortex CLI (Autonomous Coding & Machine Assistant)
+ *  C>_ Cortex CLI (Autonomous Coding & Machine Assistant)
  *  Autonomous AI Software Engineering Agent — Built for FreeLLMAPI
  * ══════════════════════════════════════════════════════════════
  *  - Native Machine Tools: read_file, write_file, edit_file,
@@ -25,33 +25,49 @@ const { randomUUID } = require("node:crypto");
 const { setTimeout: delay } = require("node:timers/promises");
 const { analyzeProjectForInit, generateProjectGuide, isPrivateFile } = require("./project-init");
 const { version: VERSION } = require("./package.json");
+const CORTEX_MARK = "C>_";
+const {
+  THEME,
+  stripAnsi,
+  getTermWidth,
+  createSpinner,
+  MarkdownStreamRenderer,
+  renderStepsChecklist,
+  renderVisualDiffBlock,
+  selectMenuOption,
+  extractRateLimitInfo,
+  formatPromptMetricsLine,
+  formatTerminalLink
+} = require("./tui");
+const {
+  DEFAULT_AUTO_COMPACT_TOKENS,
+  shouldEnableAgentContext,
+  prepareOutgoingMessages,
+  shouldAutoCompact
+} = require("./context");
+const {
+  DEFAULT_COOLDOWN_MS,
+  isGoogleApiKey,
+  maskApiKey,
+  splitConfigList,
+  dedupePreserveOrder,
+  collectNumberedKeys,
+  classifyRotationFailure,
+  selectAutoModelForPrompt,
+  RotationPool
+} = require("./rotation");
 
-// ─────────────────────────────────────────────────────────────
-// 1. Brand Styling & Theme (Cortex CLI Aesthetic)
-// ─────────────────────────────────────────────────────────────
-const THEME = {
-  // Cortex signature warm terracotta / coral / amber
-  brand: "\x1b[38;2;217;119;87m",
-  brandBright: "\x1b[38;2;240;143;110m",
-  brandBg: "\x1b[48;2;217;119;87m\x1b[38;2;20;20;20m",
-  dim: "\x1b[38;2;130;130;130m",
-  dimmer: "\x1b[38;2;85;85;85m",
-  success: "\x1b[38;2;76;175;80m",
-  green: "\x1b[38;2;76;175;80m",
-  error: "\x1b[38;2;244;67;54m",
-  warning: "\x1b[38;2;255;167;38m",
-  cyan: "\x1b[38;2;77;208;225m",
-  magenta: "\x1b[38;2;186;104;200m",
-  blue: "\x1b[38;2;100;181;246m",
-  white: "\x1b[38;2;240;240;240m",
-  bold: "\x1b[1m",
-  italic: "\x1b[3m",
-  underline: "\x1b[4m",
-  reset: "\x1b[0m"
-};
+const DEFAULT_GOOGLE_MODELS = [
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-4-helium",
+  "gemini-3.1-flash-lite",
+  "gemini-3.6-flash"
+];
 
-function getTermWidth() {
-  return Math.min(process.stdout.columns || 80, 100);
+function supportsAutoEndpointFallback(url, key) {
+  return /:3001\b|freellmapi/i.test(url || "") || /^freellmapi-/i.test(key || "");
 }
 
 function truncateText(str, max = 500) {
@@ -63,17 +79,39 @@ function truncateText(str, max = 500) {
 // ─────────────────────────────────────────────────────────────
 // 2. Environment & Configuration Loader
 // ─────────────────────────────────────────────────────────────
+function isGoogleGeminiEndpoint(url) {
+  return /generativelanguage\.googleapis\.com/i.test(url || "");
+}
+
 function loadEnvironmentConfig() {
+  const processKeys = [
+    ...splitConfigList(process.env.OPENAI_API_KEYS || ""),
+    ...splitConfigList(process.env.GEMINI_API_KEYS || ""),
+    ...splitConfigList(process.env.GOOGLE_API_KEYS || ""),
+    ...splitConfigList(process.env.OPENAI_API_KEY || ""),
+    ...splitConfigList(process.env.GEMINI_API_KEY || ""),
+    ...splitConfigList(process.env.GOOGLE_API_KEY || ""),
+    ...collectNumberedKeys((name) => process.env[name], ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
+  ];
+  const processModels = splitConfigList(
+    process.env.OPENAI_MODELS || process.env.GEMINI_MODELS || process.env.MODEL_FALLBACKS || ""
+  );
+
   const config = {
-    apiKey: process.env.OPENAI_API_KEY || null,
+    apiKey: processKeys[0] || null,
+    apiKeys: dedupePreserveOrder(processKeys),
     baseUrl: process.env.OPENAI_BASE_URL || null,
     model: process.env.OPENAI_MODEL || null,
+    models: processModels,
     effort: process.env.OPENAI_EFFORT || process.env.REASONING_EFFORT || null,
     maxTurns: process.env.MAX_TURNS || process.env.MAX_TOOL_ITERATIONS || null,
     maxRetries: process.env.MAX_RETRIES ?? null,
     requestTimeout: process.env.OPENAI_TIMEOUT_MS ?? null,
+    autoCompactTokens: process.env.AUTO_COMPACT_TOKENS ?? null,
     workingDir: process.env.WORKING_DIR || process.env.PROJECT_DIR || null
   };
+  let hasGeminiKey = Boolean(!process.env.OPENAI_API_KEY && !process.env.OPENAI_API_KEYS && (process.env.GEMINI_API_KEY || process.env.GEMINI_API_KEYS || process.env.GOOGLE_API_KEY || process.env.GOOGLE_API_KEYS || processKeys.some((k) => isGoogleApiKey(k))));
+  let port = null;
 
   if (config.workingDir) {
     config.workingDir = path.resolve(process.cwd(), config.workingDir);
@@ -109,30 +147,69 @@ function loadEnvironmentConfig() {
         const value = quoted ? quoted[2] : match[2].replace(/\s+#.*$/, "").trim();
         values.set(match[1].toUpperCase(), value);
       }
-      config.apiKey ||= values.get("OPENAI_API_KEY");
+      const envOpenAiKey = values.get("OPENAI_API_KEY");
+      const envGeminiKey = values.get("GEMINI_API_KEY") || values.get("GOOGLE_API_KEY");
+      const fileKeys = dedupePreserveOrder([
+        ...splitConfigList(values.get("OPENAI_API_KEYS") || ""),
+        ...splitConfigList(values.get("GEMINI_API_KEYS") || ""),
+        ...splitConfigList(values.get("GOOGLE_API_KEYS") || ""),
+        ...splitConfigList(envOpenAiKey || ""),
+        ...splitConfigList(envGeminiKey || ""),
+        ...collectNumberedKeys((name) => values.get(name), ["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"])
+      ]);
+      if (!config.apiKeys.length && fileKeys.length) {
+        if (!envOpenAiKey && !values.get("OPENAI_API_KEYS") && (envGeminiKey || values.get("GEMINI_API_KEYS") || values.get("GOOGLE_API_KEYS") || fileKeys.some((k) => isGoogleApiKey(k)))) {
+          hasGeminiKey = true;
+        }
+        config.apiKeys = fileKeys;
+        config.apiKey = fileKeys[0];
+      }
+      const envOverridesTarget = Boolean(process.env.OPENAI_BASE_URL || process.env.OPENAI_MODEL);
+      if (!config.models.length && !envOverridesTarget) {
+        config.models = splitConfigList(
+          values.get("OPENAI_MODELS") || values.get("GEMINI_MODELS") || values.get("MODEL_FALLBACKS") || ""
+        );
+      }
       config.baseUrl ||= values.get("OPENAI_BASE_URL");
-      const port = values.get("PORT");
-      if (!config.baseUrl && port) config.baseUrl = `http://localhost:${port}/v1`;
+      port = values.get("PORT") || null;
       config.model ||= values.get("OPENAI_MODEL");
       config.effort ||= values.get("OPENAI_EFFORT") || values.get("REASONING_EFFORT");
       config.maxTurns ||= values.get("MAX_TURNS") || values.get("MAX_TOOL_ITERATIONS");
       config.maxRetries ??= values.get("MAX_RETRIES");
       config.requestTimeout ??= values.get("OPENAI_TIMEOUT_MS");
+      config.autoCompactTokens ??= values.get("AUTO_COMPACT_TOKENS");
       const project = values.get("WORKING_DIR") || values.get("PROJECT_DIR");
       if (!config.workingDir && project) config.workingDir = path.resolve(path.dirname(envFile), project);
     } catch {}
   }
 
   // Fallback defaults
-  if (!config.baseUrl) config.baseUrl = "http://localhost:3001/v1";
-  if (!config.model) config.model = "gemini-3.8-flash";
-  if (!config.effort) config.effort = "high";
+  if (!config.baseUrl) {
+    if (hasGeminiKey || isGoogleApiKey(config.apiKey || "")) {
+      config.baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+    } else if (port) {
+      config.baseUrl = `http://localhost:${port}/v1`;
+    } else {
+      config.baseUrl = "http://localhost:3001/v1";
+    }
+  }
+  if (!config.model) config.model = isGoogleGeminiEndpoint(config.baseUrl) ? "auto" : "auto:fast";
+  if (config.models.length) {
+    config.models = dedupePreserveOrder(config.model === "auto" && !supportsAutoEndpointFallback(config.baseUrl, config.apiKey) ? config.models : [config.model, ...config.models]);
+  } else if (isGoogleGeminiEndpoint(config.baseUrl)) {
+    config.models = dedupePreserveOrder(config.model === "auto" ? DEFAULT_GOOGLE_MODELS : [config.model, ...DEFAULT_GOOGLE_MODELS]);
+  } else {
+    config.models = dedupePreserveOrder([config.model]);
+  }
+  if (!config.effort) config.effort = "low";
   const maxTurns = Number(config.maxTurns);
   config.maxTurns = Number.isSafeInteger(maxTurns) && maxTurns > 0 ? maxTurns : 100;
-  const maxRetries = Number(config.maxRetries ?? 10);
-  config.maxRetries = Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 10;
+  const maxRetries = Number(config.maxRetries ?? 2);
+  config.maxRetries = Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 2;
   const timeout = Number(config.requestTimeout ?? 120000);
   config.requestTimeout = Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2147483647 ? timeout : 120000;
+  const compactTok = Number(config.autoCompactTokens ?? DEFAULT_AUTO_COMPACT_TOKENS);
+  config.autoCompactTokens = Number.isSafeInteger(compactTok) && compactTok >= 4000 ? compactTok : DEFAULT_AUTO_COMPACT_TOKENS;
 
   return config;
 }
@@ -197,6 +274,7 @@ const setupConfig = loadSetupConfig();
 let BASE_URL = envConfig.baseUrl;
 let API_KEY = envConfig.apiKey;
 let MODEL = envConfig.model;
+let cliApiKeyOverride = null;
 let REASONING_EFFORT = envConfig.effort;
 let MAX_TURNS = Number(envConfig.maxTurns) || 100;
 let WORKING_DIR = (envConfig.workingDir && fs.existsSync(envConfig.workingDir))
@@ -206,6 +284,8 @@ let WORKING_DIR = (envConfig.workingDir && fs.existsSync(envConfig.workingDir))
     : process.cwd();
 let AUTO_APPROVE = false;
 let SHOW_DIFFS = true;
+let SHOW_THINKING = false;
+let currentSteps = [];
 
 function migrateLegacySessionsIfNeeded() {
   try {
@@ -319,8 +399,9 @@ for (let i = 0; i < args.length; i++) {
     process.exit(0);
   } else if (arg === "--help" || arg === "-h") {
     printHelpAndExit();
-  } else if (arg.startsWith("freellmapi-") || arg.startsWith("sk-")) {
+  } else if (arg.startsWith("freellmapi-") || arg.startsWith("sk-") || isGoogleApiKey(arg)) {
     API_KEY = arg;
+    cliApiKeyOverride = arg;
   } else if (arg === "--") {
     singleShotPrompt = args.slice(i + 1).join(" ");
     break;
@@ -336,9 +417,25 @@ for (let i = 0; i < args.length; i++) {
 
 BASE_URL = BASE_URL.replace(/\/+$/, "");
 
+let AUTO_MODEL_MODE = MODEL === "auto" && !supportsAutoEndpointFallback(BASE_URL, API_KEY);
+const concreteModels = envConfig.models.filter((m) => m && m !== "auto");
+const rotationModels = AUTO_MODEL_MODE
+  ? (concreteModels.length ? concreteModels : isGoogleGeminiEndpoint(BASE_URL) ? DEFAULT_GOOGLE_MODELS : ["gemini-3-flash-preview"])
+  : envConfig.models.includes(MODEL)
+    ? dedupePreserveOrder([MODEL, ...envConfig.models])
+    : isGoogleGeminiEndpoint(BASE_URL) && concreteModels.length <= 1
+      ? dedupePreserveOrder([MODEL, ...DEFAULT_GOOGLE_MODELS])
+      : dedupePreserveOrder([MODEL, ...concreteModels]);
+const rotationKeys = cliApiKeyOverride
+  ? dedupePreserveOrder([cliApiKeyOverride, ...envConfig.apiKeys])
+  : envConfig.apiKeys;
+const rotationPool = new RotationPool({ keys: rotationKeys, models: rotationModels });
+if (rotationPool.getActiveKey()) API_KEY = rotationPool.getActiveKey();
+if (!AUTO_MODEL_MODE && rotationPool.getActiveModel()) MODEL = rotationPool.getActiveModel();
+
 function printHelpAndExit() {
   console.log(`
-${THEME.brand}${THEME.bold}● Cortex CLI (Autonomous Coding & Machine Assistant)${THEME.reset}
+${THEME.brand}${THEME.bold}${CORTEX_MARK} Cortex CLI (Autonomous Coding & Machine Assistant)${THEME.reset}
 ${THEME.dim}Interactive AI engineering CLI powered by FreeLLMAPI / OpenAI${THEME.reset}
 
 ${THEME.bold}Usage:${THEME.reset}
@@ -559,20 +656,18 @@ function replaceTextFile(output, content) {
   }
 }
 
-function writeProjectGuide(projectDir, filename, replace) {
-  const analysis = analyzeProjectForInit(projectDir);
-  const title = filename.toLowerCase() === "cortex.md" ? "project guide" : "project scan";
-  const content = generateProjectGuide(analysis, title);
+function writeProjectGuide(projectDir, filename, content, replace) {
   const output = path.join(projectDir, filename);
   if (replace) replaceTextFile(output, content);
   else fs.writeFileSync(output, content, { encoding: "utf8", flag: "wx" });
-  return { analysis, output };
+  return output;
 }
 
 function scanProject({ replace = true, quiet = false } = {}) {
   if (!replace && loadProjectMemory(WORKING_DIR)?.info) return true;
   try {
-    const { analysis, output } = writeProjectGuide(WORKING_DIR, "information.md", replace);
+    const analysis = analyzeProjectForInit(WORKING_DIR);
+    const output = writeProjectGuide(WORKING_DIR, "information.md", generateProjectGuide(analysis, "project scan"), replace);
     refreshProjectContext();
     if (!quiet) {
       console.log(`\n${THEME.success}✔ Wrote ${output} from ${analysis.files.length} inspected text files.${THEME.reset}`);
@@ -612,7 +707,7 @@ async function runFirstTimeOnboardingIfNeeded(force = false) {
   // Interactive Onboarding Wizard
   const width = Math.min(getTermWidth() - 2, 74);
   console.log(`\n${THEME.brand}╭${"─".repeat(width)}╮${THEME.reset}`);
-  printBoxLine(`${THEME.brand}${THEME.bold}● Cortex CLI — Initial Project Setup & Environment Check${THEME.reset}`, width);
+  printBoxLine(`${THEME.brand}${THEME.bold}${CORTEX_MARK} Cortex CLI — Initial Project Setup & Environment Check${THEME.reset}`, width);
   printBoxLine(`Configuring your engineering workspace and AI context`, width);
   console.log(`${THEME.brand}╰${"─".repeat(width)}╯${THEME.reset}\n`);
 
@@ -630,6 +725,10 @@ async function runFirstTimeOnboardingIfNeeded(force = false) {
     const enteredKey = await askConsoleQuestion(`  ${THEME.bold}Enter your FreeLLMAPI / OpenAI API key${THEME.reset} (or press Enter to skip): `);
     if (enteredKey && enteredKey.trim()) {
       API_KEY = enteredKey.trim();
+      if (!rotationPool.keys.includes(API_KEY)) {
+        rotationPool.keys.unshift(API_KEY);
+        rotationPool.activeKeyIndex = 0;
+      }
       console.log(`  ${THEME.success}✔ API key set for this session.${THEME.reset}\n`);
     } else {
       console.log(`  ${THEME.dim}Skipped. Ensure OPENAI_API_KEY is configured before executing prompts.${THEME.reset}\n`);
@@ -1255,6 +1354,67 @@ const TOOLS_DEFINITIONS = [
         required: ["path"]
       }
     }
+  },
+  {
+    type: "function",
+    function: {
+      name: "update_steps",
+      description: "Update a live checklist of steps (pending, in_progress, done, skipped, failed).",
+      parameters: {
+        type: "object",
+        properties: {
+          steps: {
+            type: "array",
+            description: "List of { title, status } steps."
+          }
+        },
+        required: ["steps"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "ask_question",
+      description: "Ask the user a multiple-choice question in the terminal when requirements are ambiguous.",
+      parameters: {
+        type: "object",
+        properties: {
+          question: { type: "string", description: "Question to ask the user" },
+          options: { type: "array", description: "Array of option labels" }
+        },
+        required: ["question", "options"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_url",
+      description: "Fetch readable text content from an http/https URL.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "The http/https URL to fetch" }
+        },
+        required: ["url"]
+      }
+    }
+  },
+  {
+    type: "function",
+    function: {
+      name: "research_files",
+      description: "Inspect multiple workspace files in parallel and return a concise summary or excerpts.",
+      parameters: {
+        type: "object",
+        properties: {
+          paths: { type: "array", description: "List of file paths to inspect (max 8)" },
+          question: { type: "string", description: "What to look for across the files (optional)" }
+        },
+        required: ["paths"]
+      }
+    }
   }
 ];
 
@@ -1262,31 +1422,33 @@ const TOOLS_DEFINITIONS = [
 // 7. Visual Cards & Tool Execution
 // ─────────────────────────────────────────────────────────────
 function renderVisualDiff(filePath, oldText, newText) {
-  const width = Math.min(getTermWidth() - 4, 80);
-  const oldLines = (oldText || "").split(/\r?\n/);
-  const newLines = (newText || "").split(/\r?\n/);
-
-  console.log(`  ${THEME.dim}╭── Diff: ${filePath} ${"─".repeat(Math.max(0, width - filePath.length - 14))}╮${THEME.reset}`);
-  const maxDisplay = 12;
-  for (let i = 0; i < Math.min(oldLines.length, maxDisplay); i++) {
-    console.log(`  ${THEME.dim}│${THEME.reset} ${THEME.error}- ${oldLines[i]}${THEME.reset}`);
-  }
-  if (oldLines.length > maxDisplay) {
-    console.log(`  ${THEME.dim}│${THEME.reset} ${THEME.dim}... (${oldLines.length - maxDisplay} more lines removed)${THEME.reset}`);
-  }
-  for (let i = 0; i < Math.min(newLines.length, maxDisplay); i++) {
-    console.log(`  ${THEME.dim}│${THEME.reset} ${THEME.success}+ ${newLines[i]}${THEME.reset}`);
-  }
-  if (newLines.length > maxDisplay) {
-    console.log(`  ${THEME.dim}│${THEME.reset} ${THEME.dim}... (${newLines.length - maxDisplay} more lines added)${THEME.reset}`);
-  }
-  console.log(`  ${THEME.dim}╰${"─".repeat(width)}╯${THEME.reset}`);
+  console.log(renderVisualDiffBlock(filePath, oldText, newText, getTermWidth(), Boolean(process.stdout.isTTY)));
 }
 
 async function promptToolConfirmation(toolName, summary) {
   if (AUTO_APPROVE) return true;
   if (!process.stdin.isTTY) {
     console.log(`\n${THEME.warning}Tool action requires confirmation: ${toolName} (${summary}). Use --auto-approve for unattended runs.${THEME.reset}`);
+    return false;
+  }
+
+  if (process.stdout.isTTY) {
+    const picked = await selectMenuOption({
+      title: `Confirm ${toolName} (${summary})`,
+      rl: interactiveReadline,
+      options: [
+        { label: "Allow once", shortcut: "y", hint: "(y)", value: "yes" },
+        { label: "Always allow this session", shortcut: "a", hint: "(a)", value: "always" },
+        { label: "Deny", shortcut: "n", hint: "(n)", value: "no" }
+      ]
+    });
+    if (picked === "always") {
+      AUTO_APPROVE = true;
+      console.log(`  ${THEME.cyan}✔ Auto-approve enabled for this session.${THEME.reset}`);
+      return true;
+    }
+    if (picked === "yes") return true;
+    console.log(`  ${THEME.error}✖ Tool action rejected by user.${THEME.reset}`);
     return false;
   }
 
@@ -1312,7 +1474,11 @@ async function executeTool(name, params) {
   }
   for (const [key, { type }] of Object.entries(schema.properties)) {
     if (!Object.hasOwn(params, key)) continue;
-    const valid = type === "integer" ? Number.isSafeInteger(params[key]) : typeof params[key] === type;
+    const valid = type === "integer"
+      ? Number.isSafeInteger(params[key])
+      : type === "array"
+        ? Array.isArray(params[key])
+        : typeof params[key] === type;
     if (!valid) return { success: false, error: `Argument "${key}" must be of type ${type}.` };
   }
   switch (name) {
@@ -1322,7 +1488,7 @@ async function executeTool(name, params) {
         const isConfirmed = await promptToolConfirmation("read_file", `Sensitive or external path: ${params.path}`);
         if (!isConfirmed) return { success: false, error: "Sensitive file read cancelled by user." };
       }
-      console.log(`\n${THEME.brand}● Read file${THEME.reset} ${THEME.bold}${params.path}${THEME.reset}`);
+      console.log(`\n${THEME.brand}● Read file${THEME.reset} ${THEME.bold}${formatTerminalLink(params.path, fullPath)}${THEME.reset}`);
       const res = toolReadFile(params);
       if (res.success) {
         console.log(`  ${THEME.dim}└─ ${THEME.success}✔${THEME.reset} ${res.summary}${THEME.reset}`);
@@ -1337,7 +1503,7 @@ async function executeTool(name, params) {
       if (!isConfirmed) {
         return { success: false, error: "Action cancelled by user." };
       }
-      console.log(`\n${THEME.brand}● Write file${THEME.reset} ${THEME.bold}${params.path}${THEME.reset}`);
+      console.log(`\n${THEME.brand}● Write file${THEME.reset} ${THEME.bold}${formatTerminalLink(params.path, resolvePath(params.path))}${THEME.reset}`);
       const res = toolWriteFile(params);
       if (res.success) {
         console.log(`  ${THEME.dim}└─ ${THEME.success}✔${THEME.reset} ${res.message}${THEME.reset}`);
@@ -1352,7 +1518,7 @@ async function executeTool(name, params) {
       if (!isConfirmed) {
         return { success: false, error: "Action cancelled by user." };
       }
-      console.log(`\n${THEME.brand}● Edit file${THEME.reset} ${THEME.bold}${params.path}${THEME.reset}`);
+      console.log(`\n${THEME.brand}● Edit file${THEME.reset} ${THEME.bold}${formatTerminalLink(params.path, resolvePath(params.path))}${THEME.reset}`);
       const res = toolEditFile(params);
       if (res.success) {
         if (SHOW_DIFFS && res.diff) {
@@ -1370,7 +1536,7 @@ async function executeTool(name, params) {
       if (!isConfirmed) {
         return { success: false, error: "Action cancelled by user." };
       }
-      console.log(`\n${THEME.brand}● Append file${THEME.reset} ${THEME.bold}${params.path}${THEME.reset}`);
+      console.log(`\n${THEME.brand}● Append file${THEME.reset} ${THEME.bold}${formatTerminalLink(params.path, resolvePath(params.path))}${THEME.reset}`);
       const res = toolAppendFile(params);
       if (res.success) {
         console.log(`  ${THEME.dim}└─ ${THEME.success}✔${THEME.reset} ${res.message}${THEME.reset}`);
@@ -1447,6 +1613,139 @@ async function executeTool(name, params) {
       return res;
     }
 
+    case "update_steps": {
+      const validStatuses = new Set(["pending", "in_progress", "done", "skipped", "failed"]);
+      const normalized = (params.steps || [])
+        .filter((s) => s && typeof s.title === "string" && s.title.trim())
+        .slice(0, 12)
+        .map((s) => ({
+          title: s.title.trim(),
+          status: validStatuses.has(s.status) ? s.status : "pending"
+        }));
+      currentSteps = normalized;
+      if (normalized.length) {
+        console.log(`\n${renderStepsChecklist(normalized, getTermWidth())}`);
+      }
+      return { success: true, count: normalized.length, steps: normalized };
+    }
+
+    case "ask_question": {
+      const q = String(params.question || "").trim();
+      const opts = (params.options || []).map((o) => String(o || "").trim()).filter(Boolean).slice(0, 6);
+      if (!q || !opts.length) return { success: false, error: "Question and non-empty options are required." };
+      if (!process.stdin.isTTY) {
+        return { success: false, error: "Interactive terminal required for ask_question." };
+      }
+      if (process.stdout.isTTY) {
+        const picked = await selectMenuOption({
+          title: q,
+          rl: interactiveReadline,
+          options: [
+            ...opts.map((opt, idx) => ({ label: opt, shortcut: String(idx + 1), value: opt })),
+            { label: "Other (type custom answer)", value: "__OTHER__" }
+          ]
+        });
+        if (picked === "__OTHER__") {
+          const custom = await askConsoleQuestion(`  ${THEME.brand}Your answer:${THEME.reset} `);
+          return custom && custom.trim()
+            ? { success: true, answer: custom.trim() }
+            : { success: false, error: "Question cancelled by user." };
+        }
+        return picked
+          ? { success: true, answer: picked }
+          : { success: false, error: "Question cancelled by user." };
+      }
+      const list = opts.map((o, i) => `  ${i + 1}. ${o}`).join("\n");
+      const raw = await askConsoleQuestion(`\n${THEME.brand}? ${q}${THEME.reset}\n${list}\n  Choice [1-${opts.length}]: `);
+      const idx = parseInt((raw || "").trim(), 10) - 1;
+      if (idx >= 0 && idx < opts.length) return { success: true, answer: opts[idx] };
+      return raw && raw.trim() ? { success: true, answer: raw.trim() } : { success: false, error: "Question cancelled by user." };
+    }
+
+    case "fetch_url": {
+      const rawUrl = String(params.url || "").trim();
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        return { success: false, error: `Invalid URL: ${rawUrl}` };
+      }
+      if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+        return { success: false, error: "Only http and https URLs are supported." };
+      }
+      const isConfirmed = await promptToolConfirmation("fetch_url", parsedUrl.href);
+      if (!isConfirmed) return { success: false, error: "URL fetch cancelled by user." };
+      console.log(`\n${THEME.brand}● Fetch URL${THEME.reset} ${THEME.cyan}${parsedUrl.href}${THEME.reset}`);
+      try {
+        const res = await fetch(parsedUrl.href, { signal: AbortSignal.timeout(15000) });
+        const rawText = await res.text();
+        if (!res.ok) {
+          console.log(`  ${THEME.dim}└─ ${THEME.error}✖ HTTP ${res.status}${THEME.reset}`);
+          return { success: false, error: `HTTP ${res.status}` };
+        }
+        const cleaned = rawText
+          .replace(/<script[\s\S]*?<\/script>/gi, " ")
+          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 12000);
+        console.log(`  ${THEME.dim}└─ ${THEME.success}✔${THEME.reset} Fetched ${cleaned.length} chars${THEME.reset}`);
+        return { success: true, url: parsedUrl.href, content: cleaned };
+      } catch (err) {
+        console.log(`  ${THEME.dim}└─ ${THEME.error}✖ ${err.message}${THEME.reset}`);
+        return { success: false, error: err.message };
+      }
+    }
+
+    case "research_files": {
+      const targetPaths = (params.paths || []).map((p) => String(p || "").trim()).filter(Boolean).slice(0, 8);
+      if (!targetPaths.length) return { success: false, error: "Provide at least one file path." };
+      console.log(`\n${THEME.brand}● Research files${THEME.reset} ${THEME.dim}(${targetPaths.length} files)${THEME.reset}`);
+      const results = await Promise.all(targetPaths.map(async (rel) => {
+        const full = resolvePath(rel);
+        if (needsReadConfirmation(full)) {
+          return { path: rel, error: "Skipped sensitive or external file." };
+        }
+        const readRes = toolReadFile({ path: rel, start_line: 1, end_line: 160 });
+        return readRes.success
+          ? { path: rel, summary: readRes.summary, content: readRes.content }
+          : { path: rel, error: readRes.error };
+      }));
+      const okCount = results.filter((r) => !r.error).length;
+      const combined = results.map((r) => r.error ? `## ${r.path}\nError: ${r.error}` : `## ${r.path} (${r.summary})\n${r.content}`).join("\n\n");
+      if (API_KEY && params.question && combined.length > 2000) {
+        const liteModel = selectAutoModelForPrompt("summarize", rotationPool.models).model;
+        try {
+          const sumRes = await fetch(`${BASE_URL}/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_KEY}` },
+            body: JSON.stringify({
+              model: liteModel,
+              messages: [
+                { role: "system", content: "Summarize only directly observed code facts, symbols, and file paths relevant to the question." },
+                { role: "user", content: `Question: ${params.question}\n\n${truncateText(combined, 24000)}` }
+              ]
+            }),
+            signal: AbortSignal.timeout(30000)
+          });
+          if (sumRes.ok) {
+            const data = await sumRes.json();
+            const digest = data?.choices?.[0]?.message?.content;
+            recordUsage(data?.usage);
+            if (typeof digest === "string" && digest.trim()) {
+              console.log(`  ${THEME.dim}└─ ${THEME.success}✔${THEME.reset} Synthesized ${okCount}/${targetPaths.length} files via ${liteModel}${THEME.reset}`);
+              return { success: true, files_inspected: okCount, summary: digest.trim() };
+            }
+          } else {
+            await sumRes.body?.cancel().catch(() => {});
+          }
+        } catch {}
+      }
+      console.log(`  ${THEME.dim}└─ ${THEME.success}✔${THEME.reset} Inspected ${okCount}/${targetPaths.length} files${THEME.reset}`);
+      return { success: true, files_inspected: okCount, excerpts: truncateText(combined, 8000) };
+    }
+
     default:
       return { success: false, error: `Unknown tool: ${name}` };
   }
@@ -1459,21 +1758,14 @@ function buildSystemPrompt() {
   const isWin = process.platform === "win32";
   const projectMemory = loadProjectMemory(WORKING_DIR);
 
-  let prompt = `You are Cortex CLI, an autonomous senior AI engineer and machine coding assistant operating directly on the user's computer.
-You have direct access to tools that can read files, write files, edit files, append to files, list directories, search files, execute shell commands, and delete files.
+  let prompt = `You are Cortex CLI, an autonomous AI software engineer on ${process.platform} (${isWin ? "PowerShell" : "bash"}, Node ${process.version}).
+Working Directory: ${WORKING_DIR}
 
-System Environment:
-- Working Directory: ${WORKING_DIR}
-- Operating System: ${process.platform} (${process.arch})
-- Shell: ${isWin ? "PowerShell (powershell.exe)" : "bash / sh"}
-- Node.js Version: ${process.version}
-
-Core Operational Principles:
-1. ALWAYS ACT DIRECTLY: Execute machine tools to inspect, modify, test, and verify code. Never instruct the user to do what you have tools to accomplish directly.
-2. CONTEXT FIRST: Read relevant source files and check directory structure before writing code. Understand existing architecture, patterns, imports, and styling.
-3. SURGICAL EDITS: Use 'edit_file' for surgical replacements. The target text must match the file content exactly. Use 'write_file' for new files or complete overwrites.
-4. VERIFY WITH COMMANDS: After writing or updating code, run relevant build, test, or lint scripts using 'run_command' to ensure everything compiles and passes cleanly.
-5. CONCISE REPORTING: Keep explanations focused, clear, and direct. Summarize exactly what changes were made.
+Principles:
+1. Answer general questions directly. Use tools when workspace evidence or actions are needed.
+2. Read relevant files before editing; use 'research_files' for multi-file inspection and 'edit_file' for surgical edits.
+3. Verify edits with 'run_command'. Report concisely with exact file paths and observed results.
+4. For 3+ step tasks use 'update_steps'; when requirements are ambiguous use 'ask_question'.
 `;
 
   if (projectMemory) {
@@ -1540,6 +1832,7 @@ let currentSessionTitle = "New Session";
 let currentSessionCreatedAt = Date.now();
 let isCustomNamed = false;
 let usage = { reportedTokens: 0, reportedRequests: 0, requests: 0 };
+let lastPromptMetrics = null;
 
 function recordUsage(providerUsage) {
   usage.requests++;
@@ -1556,6 +1849,8 @@ function beginNewSession() {
   currentSessionCreatedAt = Date.now();
   isCustomNamed = false;
   usage = { reportedTokens: 0, reportedRequests: 0, requests: 0 };
+  lastPromptMetrics = null;
+  currentSteps = [];
   resetHistory();
 }
 
@@ -1889,44 +2184,87 @@ function chatRequestSignal(userSignal) {
   return controller.signal;
 }
 
+function retryAfterMs(header) {
+  if (!header) return 0;
+  if (/^\d+$/.test(header)) return Number(header) * 1000;
+  const date = Date.parse(header);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
 async function runAgentLoop(userInstruction) {
   if (!API_KEY) {
     console.error(`\n${THEME.error}Set OPENAI_API_KEY to send a chat message. Use /doctor to check your configuration.${THEME.reset}\n`);
     return false;
   }
+  if (shouldAutoCompact(history, envConfig.autoCompactTokens)) {
+    await handleCompactCommand({ auto: true });
+  }
+  const agentMode = shouldEnableAgentContext(userInstruction, history);
   history.push({ role: "user", content: userInstruction });
 
   let activeMaxTurns = MAX_TURNS || 100;
   let turn = 0;
-  let requestModel = MODEL;
+  const promptStartedAt = Date.now();
+  const promptMetrics = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    hasReportedUsage: false,
+    rateLimit: null
+  };
+
+  if (AUTO_MODEL_MODE) {
+    const decision = selectAutoModelForPrompt(userInstruction, rotationPool.models, { historyLength: history.length });
+    rotationPool.setActiveModel(decision.model);
+    console.log(`${THEME.dim}✦ Auto → ${THEME.cyan}${decision.model}${THEME.reset} ${THEME.dim}(${decision.tier}: ${decision.reason}${agentMode ? "" : ", lite-context"})${THEME.reset}`);
+  }
 
   while (turn < activeMaxTurns) {
     if (process.stdin.isTTY && interactiveReadline?.closed) return false;
     turn++;
     activeAbortController = new AbortController();
     const userSignal = activeAbortController.signal;
+    const deadline = Date.now() + envConfig.requestTimeout;
     const requestSignal = chatRequestSignal(userSignal);
 
+    const initialCandidate = rotationPool.selectNextAvailable() || {
+      keyIndex: rotationPool.activeKeyIndex,
+      apiKey: API_KEY,
+      model: AUTO_MODEL_MODE ? rotationPool.getActiveModel() : MODEL
+    };
+    let requestKeyIndex = initialCandidate.keyIndex;
+    let requestKey = initialCandidate.apiKey || API_KEY;
+    let requestModel = initialCandidate.model || (AUTO_MODEL_MODE ? rotationPool.getActiveModel() : MODEL);
+    API_KEY = requestKey;
+    if (!AUTO_MODEL_MODE) MODEL = requestModel;
+
+    const outgoingAgentMode = agentMode || turn > 1;
     const payload = {
       model: requestModel,
       stream: true,
-      messages: history,
-      tools: TOOLS_DEFINITIONS
+      stream_options: { include_usage: true },
+      messages: prepareOutgoingMessages(history, { agentMode: outgoingAgentMode })
     };
+    if (outgoingAgentMode) {
+      payload.tools = TOOLS_DEFINITIONS;
+    }
     if (REASONING_EFFORT && REASONING_EFFORT !== "off" && REASONING_EFFORT !== "none") {
       payload.reasoning_effort = REASONING_EFFORT;
     }
 
     let res = null;
     let retries = 0;
+    let rotations = 0;
+    const maxRotations = Math.max(1, rotationPool.keys.length * rotationPool.models.length);
     const MAX_RETRIES = envConfig.maxRetries;
     let lastNetworkError = null;
+    let lastErrorText = null;
+    const spinner = createSpinner();
 
     while (retries <= MAX_RETRIES) {
       if (requestSignal.aborted) {
+        spinner.stop();
         activeAbortController = null;
-        readline.clearLine(process.stdout, 0);
-        readline.cursorTo(process.stdout, 0);
         console.log(userSignal.aborted ? "\nRequest interrupted by user.\n" : "\nChat request timed out.\n");
         if (history.length > 0 && history[history.length - 1].role === "user") {
           history.pop();
@@ -1934,61 +2272,93 @@ async function runAgentLoop(userInstruction) {
         return false;
       }
 
-      process.stdout.write(
-        retries > 0
-          ? `${THEME.warning}⏳ Retrying connection (${retries}/${MAX_RETRIES}) to ${requestModel}...${THEME.reset}\r`
-          : `${THEME.dim}● Contacting ${requestModel}...${THEME.reset}\r`
-      );
+      const keyBadge = rotationPool.keys.length > 1 ? ` [key #${requestKeyIndex + 1}/${rotationPool.keys.length}]` : "";
+      spinner.start(retries > 0 ? `Retrying (${retries}/${MAX_RETRIES}) ${requestModel}${keyBadge}` : `Contacting ${requestModel}${keyBadge}`);
 
       try {
         res = await fetch(`${BASE_URL}/chat/completions`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "Authorization": `Bearer ${API_KEY}`
+            "Authorization": `Bearer ${requestKey}`
           },
           body: JSON.stringify(payload),
           signal: requestSignal
         });
         lastNetworkError = null;
+        lastErrorText = null;
       } catch (err) {
-        readline.clearLine(process.stdout, 0);
-        readline.cursorTo(process.stdout, 0);
+        spinner.stop();
         if (requestSignal.aborted) continue;
 
         retries++;
-        lastNetworkError = err;
+        lastNetworkError = err.cause || err;
 
         if (retries <= MAX_RETRIES) {
           const waitMs = Math.min(1000 + retries * 500, 5000);
-          process.stdout.write(
-            `${THEME.warning}⏳ Connection dropped (${err.message || "network error"}). Retrying (${retries}/${MAX_RETRIES}) in ${(waitMs / 1000).toFixed(1)}s...${THEME.reset}\r`
-          );
+          spinner.start(`Connection dropped. Retrying (${retries}/${MAX_RETRIES}) in ${(waitMs / 1000).toFixed(1)}s`);
           await delay(waitMs, undefined, { signal: requestSignal }).catch(() => {});
           continue;
         }
         break;
       }
 
-      // Check for transient server errors (429, 500, 502, 503, 504, 520-524)
-      const isTransient = [429, 500, 502, 503, 504, 520, 521, 522, 524].includes(res.status);
-      if (isTransient) {
-        retries++;
-        if (retries <= MAX_RETRIES) {
-          await res.body?.cancel().catch(() => {});
-          if (retries >= 3 && requestModel !== "auto") {
-            readline.clearLine(process.stdout, 0);
-            readline.cursorTo(process.stdout, 0);
-            console.log(`\n${THEME.warning}⚠️ Model '${requestModel}' reported busy (${res.status}). Trying 'auto' for this reply...${THEME.reset}`);
-            requestModel = "auto";
-            payload.model = "auto";
+      if (!res.ok) {
+        const headerWait = retryAfterMs(res.headers.get("retry-after"));
+        const errText = truncateText(await res.text().catch(() => ""), 600);
+        lastErrorText = errText;
+        const failure = classifyRotationFailure(res.status, errText);
+
+        if (failure.rotate && rotations < maxRotations) {
+          const cooldownMs = (failure.disableKey || failure.disableModel) ? 0 : (headerWait || DEFAULT_COOLDOWN_MS);
+          rotationPool.markFailure(requestKeyIndex, requestModel, {
+            cooldownMs,
+            disableKey: failure.disableKey,
+            disableModel: failure.disableModel
+          });
+          const next = rotationPool.selectNextAvailable();
+          if (next && (next.keyIndex !== requestKeyIndex || next.model !== requestModel)) {
+            rotations++;
+            spinner.stop();
+            if (next.model !== requestModel) {
+              console.log(`${THEME.warning}↻ ${failure.reason} on ${requestModel} — switching model to ${next.model} (Account #${next.keyIndex + 1} ${maskApiKey(next.apiKey)})${THEME.reset}`);
+            } else {
+              console.log(`${THEME.warning}↻ Account #${requestKeyIndex + 1} (${maskApiKey(requestKey)}) ${failure.reason} — switching to Account #${next.keyIndex + 1} (${maskApiKey(next.apiKey)})${THEME.reset}`);
+            }
+            requestKeyIndex = next.keyIndex;
+            requestKey = next.apiKey;
+            requestModel = next.model;
+            API_KEY = next.apiKey;
+            if (!AUTO_MODEL_MODE) MODEL = next.model;
+            payload.model = next.model;
+            continue;
           }
-          const waitMs = Math.min(1000 + retries * 500, 5000);
-          process.stdout.write(
-            `${THEME.warning}⏳ Upstream busy (HTTP ${res.status}). Retrying (${retries}/${MAX_RETRIES}) in ${(waitMs / 1000).toFixed(1)}s...${THEME.reset}\r`
-          );
-          await delay(waitMs, undefined, { signal: requestSignal }).catch(() => {});
-          continue;
+          if (failure.disableKey) {
+            break;
+          }
+        }
+
+        const isTransient = [429, 500, 502, 503, 504, 520, 521, 522, 524].includes(res.status);
+        if (isTransient) {
+          retries++;
+          if (retries <= MAX_RETRIES) {
+            const waitMs = Math.max(Math.min(1000 + retries * 500, 5000), headerWait);
+            if (Date.now() + waitMs >= deadline) {
+              spinner.stop();
+              console.log(`\nHTTP ${res.status}. Retry delay exceeds the remaining request timeout.`);
+              break;
+            }
+            const supportsAutoFallback = supportsAutoEndpointFallback(BASE_URL, requestKey);
+            if (retries >= 3 && requestModel !== "auto" && supportsAutoFallback) {
+              spinner.stop();
+              console.log(`\n${THEME.warning}⚠️ Model '${requestModel}' reported busy (${res.status}). Trying 'auto' for this reply...${THEME.reset}`);
+              requestModel = "auto";
+              payload.model = "auto";
+            }
+            spinner.start(`Upstream busy (HTTP ${res.status}). Retrying (${retries}/${MAX_RETRIES})`);
+            await delay(waitMs, undefined, { signal: requestSignal }).catch(() => {});
+            continue;
+          }
         }
         break;
       }
@@ -1996,10 +2366,8 @@ async function runAgentLoop(userInstruction) {
       break;
     }
 
-    readline.clearLine(process.stdout, 0);
-    readline.cursorTo(process.stdout, 0);
-
     if (!res || lastNetworkError) {
+      spinner.stop();
       activeAbortController = null;
       console.log(`\n${THEME.error}❌ Network Error:${THEME.reset} Could not reach ${BASE_URL} after ${retries} attempt(s).`);
       console.log(`${THEME.dim}Details: ${lastNetworkError ? lastNetworkError.message : "Connection failed"}${THEME.reset}`);
@@ -2011,7 +2379,8 @@ async function runAgentLoop(userInstruction) {
     }
 
     if (!res.ok) {
-      const errText = truncateText(await res.text().catch(() => ""), 600);
+      spinner.stop();
+      const errText = lastErrorText !== null ? lastErrorText : truncateText(await res.text().catch(() => ""), 600);
       console.log(`\n${THEME.error}❌ API Error (${res.status}):${THEME.reset} ${errText}\n`);
       activeAbortController = null;
       if (history.length > 0 && history[history.length - 1].role === "user") {
@@ -2020,12 +2389,21 @@ async function runAgentLoop(userInstruction) {
       return false;
     }
 
+    const hdrRateLimit = extractRateLimitInfo(res.headers);
+    if (hdrRateLimit) promptMetrics.rateLimit = hdrRateLimit;
+
     let fullReply = "";
     let isThinking = false;
     let thinkingStartTime = null;
     let reportedUsage;
     let finishReason;
+    let hasContent = false;
     const toolCallsMap = new Map();
+    const mdRenderer = new MarkdownStreamRenderer({
+      write: (text) => process.stdout.write(text),
+      isTTY: Boolean(process.stdout.isTTY),
+      width: getTermWidth()
+    });
 
     try {
       for await (const chunk of completionChunks(res)) {
@@ -2039,26 +2417,42 @@ async function runAgentLoop(userInstruction) {
         if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
           if (!isThinking) {
             thinkingStartTime = Date.now();
-            console.log(`${THEME.dim}╭─ Thinking ──────────────────────────────────────────╮${THEME.reset}`);
-            process.stdout.write(`  ${THEME.dim}`);
             isThinking = true;
+            if (SHOW_THINKING) {
+              spinner.stop();
+              console.log(`${THEME.dim}╭─ Thinking ──────────────────────────────────────────╮${THEME.reset}`);
+              process.stdout.write(`  ${THEME.dim}`);
+            } else {
+              spinner.start("Thinking");
+            }
           }
-          process.stdout.write(delta.reasoning_content);
+          if (SHOW_THINKING) {
+            process.stdout.write(delta.reasoning_content);
+          }
         }
 
         // Streaming Assistant Content
         if (typeof delta.content === "string" && delta.content) {
           if (isThinking) {
             const elapsed = ((Date.now() - (thinkingStartTime || Date.now())) / 1000).toFixed(1);
-            process.stdout.write(`${THEME.reset}\n${THEME.dim}╰── (${elapsed}s) ──────────────────────────────────────╯${THEME.reset}\n\n`);
+            if (SHOW_THINKING) {
+              process.stdout.write(`${THEME.reset}\n${THEME.dim}╰── (${elapsed}s) ──────────────────────────────────────╯${THEME.reset}\n\n`);
+            } else {
+              spinner.stop();
+              console.log(`  ${THEME.dim}✦ Thought for ${elapsed}s${THEME.reset}`);
+            }
             isThinking = false;
+          } else if (!hasContent) {
+            spinner.stop();
           }
-          process.stdout.write(delta.content);
+          hasContent = true;
+          mdRenderer.write(delta.content);
           fullReply += delta.content;
         }
 
         // Streaming Tool Calls
         if (Array.isArray(delta.tool_calls)) {
+          if (!hasContent && !isThinking) spinner.stop();
           for (const [position, tc] of delta.tool_calls.entries()) {
             const idx = tc.index ?? position;
             if (!toolCallsMap.has(idx)) {
@@ -2069,7 +2463,8 @@ async function runAgentLoop(userInstruction) {
                   name: tc.function?.name || "",
                   arguments: tc.function?.arguments || ""
                 },
-                ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {})
+                ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {}),
+                ...(tc.extra_content ? { extra_content: tc.extra_content } : {})
               });
             } else {
               const existing = toolCallsMap.get(idx);
@@ -2078,10 +2473,17 @@ async function runAgentLoop(userInstruction) {
               if (tc.function?.name) existing.function.name += tc.function.name;
               if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
               if (tc.thought_signature) existing.thought_signature = tc.thought_signature;
+              if (tc.extra_content) {
+                existing.extra_content = existing.extra_content
+                  ? { ...existing.extra_content, ...tc.extra_content }
+                  : tc.extra_content;
+              }
             }
           }
         }
       }
+      spinner.stop();
+      if (hasContent) mdRenderer.end();
       if ([...toolCallsMap.values()].some((call) => !call.function.name)) {
         throw new Error("The provider returned an incomplete tool call.");
       }
@@ -2090,9 +2492,22 @@ async function runAgentLoop(userInstruction) {
       }
       if (!fullReply.trim() && !toolCallsMap.size) throw new Error("The provider returned an empty reply.");
       recordUsage(reportedUsage);
+      if (reportedUsage) {
+        const pTok = Number(reportedUsage.prompt_tokens ?? reportedUsage.input_tokens ?? 0);
+        const cTok = Number(reportedUsage.completion_tokens ?? reportedUsage.output_tokens ?? 0);
+        const tTok = Number(reportedUsage.total_tokens ?? (pTok + cTok));
+        if (Number.isFinite(tTok) && (tTok > 0 || reportedUsage.total_tokens === 0)) {
+          promptMetrics.hasReportedUsage = true;
+          promptMetrics.promptTokens += Number.isFinite(pTok) ? pTok : 0;
+          promptMetrics.completionTokens += Number.isFinite(cTok) ? cTok : 0;
+          promptMetrics.totalTokens += tTok;
+        }
+      }
     } catch (streamErr) {
+      spinner.stop();
+      if (hasContent) mdRenderer.end();
       activeAbortController = null;
-      if (isThinking) process.stdout.write(THEME.reset + "\n");
+      if (isThinking && SHOW_THINKING) process.stdout.write(THEME.reset + "\n");
       if (userSignal.aborted) {
         console.log(`\n${THEME.warning}⚠️ Stream interrupted by user.${THEME.reset}\n`);
         if (fullReply) {
@@ -2117,10 +2532,14 @@ async function runAgentLoop(userInstruction) {
 
     if (isThinking) {
       const elapsed = ((Date.now() - (thinkingStartTime || Date.now())) / 1000).toFixed(1);
-      process.stdout.write(`${THEME.reset}\n${THEME.dim}╰── (${elapsed}s) ──────────────────────────────────────╯${THEME.reset}\n`);
+      if (SHOW_THINKING) {
+        process.stdout.write(`${THEME.reset}\n${THEME.dim}╰── (${elapsed}s) ──────────────────────────────────────╯${THEME.reset}\n`);
+      } else {
+        console.log(`  ${THEME.dim}✦ Thought for ${elapsed}s${THEME.reset}`);
+      }
     }
 
-    process.stdout.write("\n");
+    if (!hasContent) process.stdout.write("\n");
     if (finishReason === "length") console.log("The reply reached the provider's output limit.");
 
     const toolCalls = [...toolCallsMap.entries()].sort(([a], [b]) => a - b)
@@ -2180,6 +2599,19 @@ async function runAgentLoop(userInstruction) {
           const summarized = await runSynthesisPass(history, requestModel);
           saveCurrentSession();
           if (!summarized) console.log("Tool results are saved in the session. The provider did not return a summary.");
+          lastPromptMetrics = {
+            elapsedMs: Date.now() - promptStartedAt,
+            promptTokens: promptMetrics.promptTokens,
+            completionTokens: promptMetrics.completionTokens,
+            totalTokens: promptMetrics.totalTokens,
+            hasReportedUsage: promptMetrics.hasReportedUsage,
+            estimatedTokens: Math.max(1, Math.ceil(((userInstruction || "").length + (fullReply || "").length) / 4)),
+            turnsUsed: turn,
+            maxTurns: activeMaxTurns,
+            rateLimit: promptMetrics.rateLimit,
+            poolSummary: rotationPool.getPoolSummary()
+          };
+          console.log(formatPromptMetricsLine(lastPromptMetrics));
           return summarized;
         }
       }
@@ -2189,6 +2621,19 @@ async function runAgentLoop(userInstruction) {
     } else {
       // Turn complete
       history.push({ role: "assistant", content: fullReply });
+      lastPromptMetrics = {
+        elapsedMs: Date.now() - promptStartedAt,
+        promptTokens: promptMetrics.promptTokens,
+        completionTokens: promptMetrics.completionTokens,
+        totalTokens: promptMetrics.totalTokens,
+        hasReportedUsage: promptMetrics.hasReportedUsage,
+        estimatedTokens: Math.max(1, Math.ceil(((userInstruction || "").length + (fullReply || "").length) / 4)),
+        turnsUsed: turn,
+        maxTurns: activeMaxTurns,
+        rateLimit: promptMetrics.rateLimit,
+        poolSummary: rotationPool.getPoolSummary()
+      };
+      console.log(formatPromptMetricsLine(lastPromptMetrics));
       break;
     }
   }
@@ -2201,6 +2646,51 @@ async function runAgentLoop(userInstruction) {
 // ─────────────────────────────────────────────────────────────
 // 10. Slash Commands Implementation
 // ─────────────────────────────────────────────────────────────
+async function generateMemoryWithModel(analysis) {
+  const instruction = fs.readFileSync(path.join(__dirname, "init-prompt.md"), "utf8");
+  // Send script names and manifest paths, omitting raw shell commands from the model input.
+  const evidence = generateProjectGuide(analysis, "project guide", { includeScriptBodies: false });
+  const payload = {
+    model: AUTO_MODEL_MODE ? rotationPool.getActiveModel() : MODEL,
+    stream: true,
+    messages: [
+      { role: "system", content: instruction },
+      { role: "user", content: truncateText(evidence, 32000) }
+    ]
+  };
+  if (REASONING_EFFORT && !["none", "off"].includes(REASONING_EFFORT)) payload.reasoning_effort = REASONING_EFFORT;
+  const controller = new AbortController();
+  activeAbortController = controller;
+  try {
+    const response = await fetch(`${BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${API_KEY}` },
+      body: JSON.stringify(payload),
+      signal: chatRequestSignal(controller.signal)
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Memory generation failed (HTTP ${response.status}).`);
+    }
+    let markdown = "";
+    let usage;
+    for await (const chunk of completionChunks(response)) {
+      usage = chunk.usage ?? usage;
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason && choice.finish_reason !== "stop") throw new Error("The provider did not finish the memory file.");
+      const message = choice?.delta || choice?.message;
+      if (typeof message?.content === "string") markdown += message.content;
+      if (markdown.length > 32000) throw new Error("The generated memory exceeds 32,000 characters.");
+    }
+    markdown = markdown.trim();
+    if (!/^# [^\n]+\n+\s*\S/.test(markdown)) throw new Error("Expected a Markdown project heading and a nonempty guide.");
+    recordUsage(usage);
+    return markdown + "\n";
+  } finally {
+    activeAbortController = null;
+  }
+}
+
 async function handleInitCommand(args = "") {
   const tokens = args.match(/"[^"]*"|'[^']*'|\S+/g) || [];
   const forceFlags = new Set(["--force", "-f"]);
@@ -2223,7 +2713,10 @@ async function handleInitCommand(args = "") {
   process.stdout.write(`\n${THEME.brand}● Inspecting ${projectDir} to generate cortex.md...${THEME.reset} `);
   try {
     const filename = existingGuide ? path.basename(existingGuide) : "cortex.md";
-    const { analysis, output } = writeProjectGuide(projectDir, filename, isForce);
+    const analysis = analyzeProjectForInit(projectDir);
+    console.log(API_KEY ? `Drafting project memory with ${MODEL}...` : "No API key configured. Generating a local project guide.");
+    const content = API_KEY ? await generateMemoryWithModel(analysis) : generateProjectGuide(analysis);
+    const output = writeProjectGuide(projectDir, filename, content, isForce);
     if (path.resolve(projectDir) === path.resolve(WORKING_DIR)) {
       refreshProjectContext();
       saveCurrentSession();
@@ -2239,17 +2732,17 @@ async function handleInitCommand(args = "") {
   }
 }
 
-async function handleCompactCommand() {
+async function handleCompactCommand({ auto = false } = {}) {
   if (!API_KEY) {
-    console.error("\nSet OPENAI_API_KEY to summarize the conversation.\n");
+    if (!auto) console.error("\nSet OPENAI_API_KEY to summarize the conversation.\n");
     return;
   }
   if (history.length <= 3) {
-    console.log(`\n${THEME.dim}History is already compact (${history.length} messages).${THEME.reset}\n`);
+    if (!auto) console.log(`\n${THEME.dim}History is already compact (${history.length} messages).${THEME.reset}\n`);
     return;
   }
 
-  console.log(`\n${THEME.brand}● Compacting conversation history...${THEME.reset}`);
+  console.log(`\n${THEME.brand}● ${auto ? "Auto-compacting" : "Compacting"} conversation history...${THEME.reset}`);
   const messagesToSummarize = history.slice(1);
   const prompt = `Summarize the key decisions, code changes, tool outputs, and context from the following conversation history into a concise engineering summary that can serve as the new starting context:\n\n${JSON.stringify(messagesToSummarize)}`;
 
@@ -2261,7 +2754,7 @@ async function handleCompactCommand() {
         "Authorization": `Bearer ${API_KEY}`
       },
       body: JSON.stringify({
-        model: MODEL,
+        model: AUTO_MODEL_MODE ? selectAutoModelForPrompt("summarize", rotationPool.models).model : MODEL,
         messages: [{ role: "user", content: prompt }]
       }),
       signal: AbortSignal.timeout(120000)
@@ -2291,11 +2784,12 @@ async function handleCompactCommand() {
 }
 
 async function handleDoctorCommand() {
-  console.log(`\n${THEME.brand}${THEME.bold}● Cortex CLI Health Check & Diagnostics${THEME.reset}\n`);
+  console.log(`\n${THEME.brand}${THEME.bold}${CORTEX_MARK} Cortex CLI Health Check & Diagnostics${THEME.reset}\n`);
 
   // 1. Endpoint Check
   process.stdout.write(`  Checking model list (${BASE_URL}/models)... `);
   let modelIds = null;
+  const startedAt = Date.now();
   try {
     const res = await fetch(`${BASE_URL}/models`, {
       headers: API_KEY ? { "Authorization": `Bearer ${API_KEY}` } : {},
@@ -2305,26 +2799,30 @@ async function handleDoctorCommand() {
       const body = await res.json();
       if (!Array.isArray(body?.data)) throw new Error("Response did not contain a model list");
       modelIds = body.data.map((model) => model?.id).filter((id) => typeof id === "string");
-      console.log(`${THEME.success}✔ Received ${modelIds.length} model IDs${THEME.reset}`);
+      console.log(`${THEME.success}✔ Received ${modelIds.length} model IDs in ${Date.now() - startedAt} ms${THEME.reset}`);
     } else {
       console.log(`${THEME.warning}⚠ HTTP ${res.status}${THEME.reset}`);
       await res.body?.cancel();
     }
   } catch (e) {
-    console.log(`${THEME.error}✖ Could not read the model list (${e.message})${THEME.reset}`);
+    console.log(`${THEME.error}✖ Could not read the model list (${e.cause?.code || e.message})${THEME.reset}`);
   }
 
   // 2. API Key Check
   process.stdout.write(`  Checking API Key... `);
   if (API_KEY) {
-    console.log(`${THEME.success}✔ Configured${THEME.reset}`);
+    if (rotationPool.keys.length > 1) {
+      console.log(`${THEME.success}✔ ${rotationPool.keys.length} keys configured${THEME.reset} ${THEME.dim}(active #${rotationPool.activeKeyIndex + 1}: ${maskApiKey(API_KEY)})${THEME.reset}`);
+    } else {
+      console.log(`${THEME.success}✔ Configured${THEME.reset}`);
+    }
   } else {
     console.log(`${THEME.error}✖ Missing OPENAI_API_KEY${THEME.reset}`);
   }
 
   // 3. Model & Effort
   console.log(`  Project Name: ${THEME.bold}${THEME.green}${getProjectName(WORKING_DIR)}${THEME.reset}`);
-  console.log(`  Active Model: ${THEME.cyan}${MODEL}${THEME.reset}`);
+  console.log(`  Active Model: ${THEME.cyan}${AUTO_MODEL_MODE ? `auto (${rotationPool.getActiveModel()})` : MODEL}${THEME.reset}${rotationPool.models.length > 1 ? ` ${THEME.dim}(pool: ${rotationPool.models.join(", ")})${THEME.reset}` : ""}`);
   console.log(`  Reasoning Effort: ${THEME.cyan}${REASONING_EFFORT || "default"}${THEME.reset}`);
   console.log(`  Working Directory: ${THEME.dim}${WORKING_DIR}${THEME.reset}`);
 
@@ -2346,11 +2844,15 @@ async function handleDoctorCommand() {
   console.log(`  Git Repository: ${branch ? `${THEME.success}✔ Branch: ${branch}${THEME.reset}` : `${THEME.dim}Not a git repo${THEME.reset}`}`);
 
   console.log(`\n${THEME.brand}● Summary:${THEME.reset}`);
+  const checkModels = AUTO_MODEL_MODE ? rotationPool.models : [MODEL];
+  const matchedModels = modelIds ? checkModels.filter((m) => modelIds.includes(m) || modelIds.includes(`models/${m}`)) : [];
   if (!modelIds) {
     console.log("  Check the endpoint URL, service status, and credentials.\n");
-  } else if (!modelIds.includes(MODEL)) {
+  } else if (!matchedModels.length) {
     console.log(`  The endpoint did not list "${MODEL}". Check the model ID with your provider.`);
     if (modelIds.length) console.log(`  Listed models include ${modelIds.slice(0, 8).join(", ")}.`);
+  } else if (AUTO_MODEL_MODE) {
+    console.log(`  Auto mode ready (${matchedModels.length}/${checkModels.length} pool models listed: ${matchedModels.join(", ")}).\n`);
   } else {
     console.log(`  The model list includes "${MODEL}".\n`);
   }
@@ -2405,17 +2907,24 @@ function deleteWordLeft(line, cursor) {
 }
 
 function getPromptHeaderString() {
+  const width = getTermWidth();
   const project = getProjectName(WORKING_DIR);
   const branch = getGitBranch();
   const gitPart = branch ? ` ${THEME.dim}[${branch}]${THEME.reset}` : "";
   const sessionPart = (currentSessionTitle && currentSessionTitle !== "New Session")
-    ? ` ${THEME.dim}|${THEME.reset} ${THEME.cyan}"${currentSessionTitle}"${THEME.reset}`
+    ? ` ${THEME.dim}·${THEME.reset} ${THEME.cyan}"${currentSessionTitle}"${THEME.reset}`
     : "";
-  return `${THEME.brand}╭─ ${THEME.bold}${project}${THEME.reset}${gitPart}${sessionPart} ${THEME.dim}(${MODEL})${THEME.reset}`;
+  const permPart = AUTO_APPROVE ? `${THEME.success}auto${THEME.reset}` : `${THEME.dim}confirm${THEME.reset}`;
+  const keyPart = rotationPool.keys.length > 1 ? ` ${THEME.dim}· key #${rotationPool.activeKeyIndex + 1}/${rotationPool.keys.length}${THEME.reset}` : "";
+  const estTokens = Math.ceil(JSON.stringify(history).length / 4);
+  const tokPart = usage.reportedTokens ? `${usage.reportedTokens.toLocaleString()} tok` : `~${estTokens} tok`;
+  const divider = `${THEME.dimmer}${"─".repeat(width)}${THEME.reset}`;
+  const statusLine = `${THEME.brand}● ${THEME.bold}${project}${THEME.reset}${gitPart}${sessionPart} ${THEME.dim}· ${MODEL} (${REASONING_EFFORT || "low"}) ·${THEME.reset} ${permPart}${keyPart} ${THEME.dim}· ${tokPart}${THEME.reset}`;
+  return `${divider}\n${statusLine}`;
 }
 
-const PROMPT_PRIMARY = `${THEME.brand}╰─❯${THEME.reset} `;
-const PROMPT_CONTINUATION = `${THEME.brand}  │${THEME.reset} `;
+const PROMPT_PRIMARY = `${THEME.brand}❯${THEME.reset} `;
+const PROMPT_CONTINUATION = `${THEME.dim}│${THEME.reset} `;
 
 function getPromptString() {
   return PROMPT_PRIMARY;
@@ -2423,10 +2932,6 @@ function getPromptString() {
 
 function printPromptHeader() {
   console.log(getPromptHeaderString());
-}
-
-function stripAnsi(str) {
-  return (str || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "");
 }
 
 function printBoxLine(content, width) {
@@ -2442,21 +2947,23 @@ function printCortexBanner() {
   const projectName = getProjectName(WORKING_DIR);
 
   console.log(`\n${THEME.brand}╭${"─".repeat(width)}╮${THEME.reset}`);
-  printBoxLine(`${THEME.brand}${THEME.bold}● Cortex CLI${THEME.reset} ${THEME.dim}(v${VERSION})${THEME.reset}`, width);
-  printBoxLine(`Project: ${THEME.bold}${THEME.green}${projectName}${THEME.reset}`, width);
-  printBoxLine(`Dir: ${THEME.white}${path.basename(WORKING_DIR)}${THEME.reset}${branch ? `  ${THEME.dim}|${THEME.reset}  Git: ${THEME.magenta}${branch}${THEME.reset}` : ""}  ${THEME.dim}|${THEME.reset}  Approvals: ${AUTO_APPROVE ? `${THEME.success}auto${THEME.reset}` : `${THEME.warning}confirm${THEME.reset}`}`, width);
-  printBoxLine(`Model: ${THEME.cyan}${MODEL}${THEME.reset}  ${THEME.dim}|${THEME.reset}  Effort: ${THEME.cyan}${REASONING_EFFORT || "high"}${THEME.reset}  ${THEME.dim}|${THEME.reset}  Max Turns: ${THEME.cyan}${MAX_TURNS}${THEME.reset}`, width);
+  printBoxLine(`${THEME.brand}${THEME.bold}${CORTEX_MARK} Cortex CLI${THEME.reset} ${THEME.dim}(v${VERSION})${THEME.reset}`, width);
+  printBoxLine(`${THEME.dim}Workspace:${THEME.reset} ${THEME.bold}${THEME.white}${projectName}${THEME.reset}${branch ? ` ${THEME.dim}[${THEME.magenta}${branch}${THEME.dim}]${THEME.reset}` : ""}  ${THEME.dim}·${THEME.reset}  ${AUTO_APPROVE ? `${THEME.success}auto-approve${THEME.reset}` : `${THEME.warning}confirm${THEME.reset}`}`, width);
+  printBoxLine(`${THEME.dim}Model:${THEME.reset}     ${THEME.cyan}${MODEL}${THEME.reset} ${THEME.dim}(effort: ${REASONING_EFFORT || "low"}, thinking: ${SHOW_THINKING ? "expanded" : "compact"})${THEME.reset}`, width);
+  if (rotationPool.keys.length > 1) {
+    printBoxLine(`${THEME.dim}Accounts:${THEME.reset}  ${THEME.success}${rotationPool.keys.length} keys loaded${THEME.reset} ${THEME.dim}(active: #${rotationPool.activeKeyIndex + 1} ${maskApiKey(API_KEY)})${THEME.reset}`, width);
+  }
   if (currentSessionTitle && currentSessionTitle !== "New Session") {
-    printBoxLine(`Session: ${THEME.cyan}${currentSessionTitle}${THEME.reset} ${THEME.dim}(${currentSessionId})${THEME.reset}`, width);
+    printBoxLine(`${THEME.dim}Session:${THEME.reset}   ${THEME.cyan}${currentSessionTitle}${THEME.reset} ${THEME.dim}(${currentSessionId})${THEME.reset}`, width);
   }
   if (memory && (memory.cortex || memory.info)) {
     const memFile = memory.cortex ? memory.cortex.file : memory.info.file;
-    printBoxLine(`Memory: ${THEME.success}✔ ${memFile}${THEME.reset}`, width);
+    printBoxLine(`${THEME.dim}Context:${THEME.reset}   ${THEME.success}✔ ${memFile}${THEME.reset}`, width);
   } else {
-    printBoxLine(`Memory: ${THEME.dim}None (run /init to generate cortex.md)${THEME.reset}`, width);
+    printBoxLine(`${THEME.dim}Context:   None (run /init to generate cortex.md)${THEME.reset}`, width);
   }
   console.log(`${THEME.brand}╰${"─".repeat(width)}╯${THEME.reset}`);
-  console.log(`${THEME.dim}Prompt: ${THEME.bold}Enter${THEME.dim} to send, ${THEME.brand}${THEME.bold}ctrl+j${THEME.reset} ${THEME.dim}(or Shift+Enter) for new line, ${THEME.brand}/help${THEME.dim} for commands.${THEME.reset}\n`);
+  console.log(`${THEME.dim}Enter to send · Ctrl+J newline · Tab autocomplete · /help for commands${THEME.reset}\n`);
 }
 const printClaudeBanner = printCortexBanner;
 
@@ -2493,11 +3000,23 @@ async function startREPL() {
     printSessionResumed(resumedSession);
   }
 
+  const slashCommands = [
+    "/help", "/sessions", "/session-id", "/rename", "/resume", "/new", "/save",
+    "/scan", "/info", "/project", "/init", "/memory", "/compact", "/tokens",
+    "/clear", "/doctor", "/git", "/model", "/keys", "/quota", "/effort", "/thinking", "/steps",
+    "/turns", "/permissions", "/diff", "/pwd", "/cd", "/ls", "/read",
+    "/multiline", "/exit", "/quit"
+  ];
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
     prompt: PROMPT_PRIMARY,
-    terminal: Boolean(process.stdin.isTTY)
+    terminal: Boolean(process.stdin.isTTY),
+    completer: (line) => {
+      if (!line.startsWith("/")) return [[], line];
+      const hits = slashCommands.filter((c) => c.startsWith(line.toLowerCase()));
+      return [hits.length ? hits : slashCommands, line];
+    }
   });
   interactiveReadline = rl;
 
@@ -2523,6 +3042,31 @@ async function startREPL() {
         }, 150);
       }
     });
+  }
+
+  let slashHintVisible = false;
+  function clearSlashHint() {
+    if (!slashHintVisible || !process.stdout.isTTY) return;
+    process.stdout.write("\x1b7\n\x1b[2K\x1b8");
+    slashHintVisible = false;
+  }
+  function updateSlashHint() {
+    if (!process.stdin.isTTY || !process.stdout.isTTY || inBlockMode || isExecuting || multilineBuffer.length > 0) {
+      clearSlashHint();
+      return;
+    }
+    const current = rl.line || "";
+    if (!current.startsWith("/") || current.includes(" ")) {
+      clearSlashHint();
+      return;
+    }
+    const matches = slashCommands.filter((c) => c.startsWith(current.toLowerCase())).slice(0, 6);
+    if (!matches.length) {
+      clearSlashHint();
+      return;
+    }
+    process.stdout.write(`\x1b7\n\x1b[2K${THEME.dim}  Commands: ${matches.join("  ")}${THEME.reset}\x1b8`);
+    slashHintVisible = true;
   }
 
   const origTtyWrite = rl._ttyWrite;
@@ -2603,6 +3147,7 @@ async function startREPL() {
 
     // 6. If newline requested: push current line, visually output continuation line, and do NOT submit
     if (isCtrlJ) {
+      clearSlashHint();
       lastCtrlJAt = Date.now();
       multilineBuffer.push(rl.line);
       rl.line = "";
@@ -2615,9 +3160,14 @@ async function startREPL() {
     // 7. Track plain Return (\r) timestamp to distinguish standalone LF from CRLF Enter
     if (key.name === "return" || s === "\r" || (typeof s === "string" && s.charCodeAt(0) === 13)) {
       lastReturnAt = Date.now();
+      clearSlashHint();
     }
 
-    return origTtyWrite.apply(this, arguments);
+    const ret = origTtyWrite.apply(this, arguments);
+    if (key.name !== "return" && s !== "\r" && !(typeof s === "string" && s.charCodeAt(0) === 13)) {
+      setImmediate(updateSlashHint);
+    }
+    return ret;
   };
 
   printPromptHeader();
@@ -2836,7 +3386,12 @@ async function startREPL() {
 
         case "/init":
         case "/in":
-          await handleInitCommand(val);
+          isExecuting = true;
+          try {
+            await handleInitCommand(val);
+          } finally {
+            isExecuting = false;
+          }
           break;
 
         case "/memory":
@@ -2893,6 +3448,9 @@ async function startREPL() {
           console.log(`  Messages in Context: ${history.length - 1} (excluding system prompt)`);
           console.log(`  Estimated Context  : ~${Math.ceil(JSON.stringify(history).length / 4).toLocaleString()} tokens (4 characters per token)`);
           console.log(`  Reported API Usage : ${usage.reportedRequests ? `${usage.reportedTokens.toLocaleString()} tokens across ${usage.reportedRequests}/${usage.requests} completed requests` : "Token counts unavailable from provider"}`);
+          if (lastPromptMetrics) {
+            console.log(`  Last Prompt        :${formatPromptMetricsLine(lastPromptMetrics).trimStart()}`);
+          }
           console.log(`  Active Model       : ${MODEL}`);
           console.log(`  Reasoning Effort   : ${REASONING_EFFORT}`);
           console.log(`  Max Turns / Prompt : ${MAX_TURNS}`);
@@ -2954,23 +3512,127 @@ async function startREPL() {
         case "/model":
           if (val) {
             MODEL = val;
+            AUTO_MODEL_MODE = val === "auto" && !supportsAutoEndpointFallback(BASE_URL, API_KEY);
+            if (!AUTO_MODEL_MODE) rotationPool.setActiveModel(val);
             rl.setPrompt(getPromptString());
-            console.log(`\n🔄 Switched active model to: ${THEME.cyan}${MODEL}${THEME.reset}\n`);
+            console.log(`\n🔄 Switched active model to: ${THEME.cyan}${AUTO_MODEL_MODE ? "auto (prompt-routed)" : MODEL}${THEME.reset}\n`);
+          } else if (process.stdin.isTTY && process.stdout.isTTY && rotationPool.models.length > 1) {
+            const menuChoices = [
+              ...(!supportsAutoEndpointFallback(BASE_URL, API_KEY) ? [{ label: "auto", hint: "(pick per prompt)", value: "auto" }] : []),
+              ...rotationPool.models.map((m) => ({
+                label: m,
+                hint: !AUTO_MODEL_MODE && m === MODEL ? "(active)" : "",
+                value: m
+              }))
+            ];
+            const picked = await selectMenuOption({
+              title: "Select active model",
+              rl,
+              defaultIndex: AUTO_MODEL_MODE ? 0 : Math.max(0, menuChoices.findIndex((c) => c.value === MODEL)),
+              options: menuChoices
+            });
+            if (picked) {
+              MODEL = picked;
+              AUTO_MODEL_MODE = picked === "auto" && !supportsAutoEndpointFallback(BASE_URL, API_KEY);
+              if (!AUTO_MODEL_MODE) rotationPool.setActiveModel(picked);
+              rl.setPrompt(getPromptString());
+              console.log(`\n🔄 Switched active model to: ${THEME.cyan}${AUTO_MODEL_MODE ? "auto (prompt-routed)" : MODEL}${THEME.reset}\n`);
+            }
           } else {
             console.log(`\nActive model: ${THEME.cyan}${MODEL}${THEME.reset}. Usage: /model <name>\n`);
           }
           break;
+
+        case "/keys":
+        case "/quota": {
+          const arg = val.toLowerCase();
+          if (arg === "next") {
+            const nextIdx = (rotationPool.activeKeyIndex + 1) % Math.max(1, rotationPool.keys.length);
+            if (rotationPool.setActiveKeyIndex(nextIdx)) {
+              API_KEY = rotationPool.getActiveKey();
+              console.log(`\n🔑 Switched to Account #${nextIdx + 1} (${maskApiKey(API_KEY)})\n`);
+            } else {
+              console.log(`\n${THEME.warning}No other active API key available.${THEME.reset}\n`);
+            }
+            break;
+          }
+          const num = parseInt(arg, 10);
+          if (arg && Number.isInteger(num) && num >= 1 && num <= rotationPool.keys.length) {
+            if (rotationPool.setActiveKeyIndex(num - 1)) {
+              API_KEY = rotationPool.getActiveKey();
+              console.log(`\n🔑 Switched to Account #${num} (${maskApiKey(API_KEY)})\n`);
+            } else {
+              console.log(`\n${THEME.error}Account #${num} is disabled due to authentication failure.${THEME.reset}\n`);
+            }
+            break;
+          }
+          const snapshot = rotationPool.getStatusSnapshot();
+          console.log(`\n${THEME.brand}● API Key Pool (${snapshot.length} configured):${THEME.reset}`);
+          if (!snapshot.length) {
+            console.log(`  ${THEME.dim}No API keys configured.${THEME.reset}`);
+          } else {
+            for (const entry of snapshot) {
+              const marker = entry.active ? `${THEME.cyan}● active${THEME.reset}` : entry.disabled ? `${THEME.error}✖ disabled${THEME.reset}` : `${THEME.success}○ ready${THEME.reset}`;
+              const cool = entry.coolingModels.length
+                ? ` ${THEME.warning}[cooling: ${entry.coolingModels.map((c) => `${c.model} ${c.remainingSec}s`).join(", ")}]${THEME.reset}`
+                : "";
+              console.log(`  #${entry.number}  ${entry.maskedKey}  ${marker}${cool}`);
+            }
+          }
+          console.log(`${THEME.dim}Fallback models: ${rotationPool.models.join(" → ")}${THEME.reset}`);
+          console.log(`${THEME.dim}Tip: /keys next or /keys <number> to switch account manually.${THEME.reset}\n`);
+          break;
+        }
 
         case "/effort": {
           const eff = val.toLowerCase();
           if (["high", "medium", "low", "none", "off"].includes(eff)) {
             REASONING_EFFORT = eff === "off" ? "none" : eff;
             console.log(`\n⚙️ Reasoning effort set to: ${THEME.cyan}${REASONING_EFFORT}${THEME.reset}\n`);
+          } else if (!eff && process.stdin.isTTY && process.stdout.isTTY) {
+            const picked = await selectMenuOption({
+              title: "Select reasoning effort",
+              rl,
+              options: [
+                { label: "low", hint: "(fast responses)", value: "low" },
+                { label: "medium", hint: "(balanced)", value: "medium" },
+                { label: "high", hint: "(deep reasoning)", value: "high" },
+                { label: "none", hint: "(minimal/off)", value: "none" }
+              ]
+            });
+            if (picked) {
+              REASONING_EFFORT = picked;
+              console.log(`\n⚙️ Reasoning effort set to: ${THEME.cyan}${REASONING_EFFORT}${THEME.reset}\n`);
+            }
           } else {
             console.log(`\nUsage: /effort high | medium | low | none | off\n`);
           }
           break;
         }
+
+        case "/thinking": {
+          const mode = val.toLowerCase();
+          if (mode === "on" || mode === "expand" || mode === "show") {
+            SHOW_THINKING = true;
+          } else if (mode === "off" || mode === "collapse" || mode === "compact" || mode === "hide") {
+            SHOW_THINKING = false;
+          } else if (!mode) {
+            SHOW_THINKING = !SHOW_THINKING;
+          } else {
+            console.log("\nUsage: /thinking on | off\n");
+            break;
+          }
+          console.log(`\n✦ Thinking display: ${THEME.cyan}${SHOW_THINKING ? "expanded" : "compact"}${THEME.reset}\n`);
+          break;
+        }
+
+        case "/steps":
+          if (currentSteps.length) {
+            console.log(`\n${renderStepsChecklist(currentSteps, getTermWidth())}\n`);
+          } else {
+            console.log(`\n${THEME.dim}No active progress steps in this session.${THEME.reset}\n`);
+          }
+          break;
 
         case "/permissions":
         case "/permission": {
@@ -2982,8 +3644,24 @@ async function startREPL() {
             AUTO_APPROVE = false;
             console.log(`\n✔ Strict permissions enabled. The CLI will ask before executing tools.\n`);
           } else if (!mode) {
-            AUTO_APPROVE = !AUTO_APPROVE;
-            console.log(`\nPermissions toggled: Auto-approve is now ${AUTO_APPROVE ? "ON" : "OFF (Confirming)"}.\n`);
+            if (process.stdin.isTTY && process.stdout.isTTY) {
+              const picked = await selectMenuOption({
+                title: "Select tool permission mode",
+                rl,
+                defaultIndex: AUTO_APPROVE ? 1 : 0,
+                options: [
+                  { label: "confirm", hint: "(ask before edits and commands)", value: "confirm" },
+                  { label: "auto", hint: "(auto-execute tools)", value: "auto" }
+                ]
+              });
+              if (picked) {
+                AUTO_APPROVE = picked === "auto";
+                console.log(`\nPermissions updated: Auto-approve is now ${AUTO_APPROVE ? "ON" : "OFF (Confirming)"}.\n`);
+              }
+            } else {
+              AUTO_APPROVE = !AUTO_APPROVE;
+              console.log(`\nPermissions toggled: Auto-approve is now ${AUTO_APPROVE ? "ON" : "OFF (Confirming)"}.\n`);
+            }
           } else {
             console.log("\nUsage: /permissions auto | confirm\n");
           }
@@ -3058,8 +3736,11 @@ ${THEME.bold}Engineering & Context:${THEME.reset}
   ${THEME.brand}/git${THEME.reset}                  Show git branch, working tree status, and recent log
 
 ${THEME.bold}Settings & Model Control:${THEME.reset}
-  ${THEME.brand}/model <name>${THEME.reset}         Switch active model (e.g. gemini-3.8-flash, auto)
-  ${THEME.brand}/effort <level>${THEME.reset}       Set reasoning effort (high | medium | low | off)
+  ${THEME.brand}/model [name]${THEME.reset}        Switch active model (or pick from fallbacks)
+  ${THEME.brand}/keys [next|n]${THEME.reset}        View or switch Google/OpenAI API accounts
+  ${THEME.brand}/effort [level]${THEME.reset}       Set reasoning effort (high | medium | low | off)
+  ${THEME.brand}/thinking [on|off]${THEME.reset}    Toggle expanded vs compact thinking display
+  ${THEME.brand}/steps${THEME.reset}                Show current task progress checklist
   ${THEME.brand}/turns [n]${THEME.reset}            View or set tool iteration limit (default: 100)
   ${THEME.brand}/permissions${THEME.reset}          Toggle tool auto-approval (auto | confirm)
   ${THEME.brand}/diff [on|off]${THEME.reset}        Toggle colored file edit diffs
@@ -3374,7 +4055,7 @@ async function main() {
       }
     }
 
-    console.log(`\n${THEME.brand}● Cortex CLI Task:${THEME.reset} ${THEME.bold}${singleShotPrompt}${THEME.reset}\n`);
+    console.log(`\n${THEME.brand}${CORTEX_MARK} Cortex CLI Task:${THEME.reset} ${THEME.bold}${singleShotPrompt}${THEME.reset}\n`);
     if (!await runAgentLoop(singleShotPrompt)) process.exitCode = 1;
     return;
   } else {

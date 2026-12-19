@@ -1,16 +1,17 @@
-# 🧠 Cortex CLI
+# <img src="app/icon.svg" width="32" height="32" alt=""> Cortex CLI
 
-> A zero-dependency, standalone autonomous AI engineering assistant. Connects seamlessly to any OpenAI-compatible endpoint or local LLM server (such as FreeLLMAPI, LM Studio, Ollama, vLLM, or OpenAI).
+> A standalone autonomous terminal AI engineering assistant and a Next.js conversational web app. Connects to Google Gemini and OpenAI-compatible endpoints such as FreeLLMAPI, LM Studio, Ollama, vLLM, or OpenAI.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](https://opensource.org/licenses/MIT)
 [![Node.js](https://img.shields.io/badge/Node.js-v18%2B-green.svg)](https://nodejs.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(Native%20APIs)-blue.svg)](https://nodejs.org/)
+[![CLI Dependencies](https://img.shields.io/badge/CLI%20Dependencies-0%20(Native%20APIs)-blue.svg)](https://nodejs.org/)
 
 ---
 
 ## 🌟 Key Features
 
-- **⚡ Zero External Dependencies**: Built entirely with native Node.js core modules (`http`, `https`, `readline`, `child_process`, `fs`). No `npm install` needed for core CLI!
+- **⚡ Zero-dependency CLI**: Built with native Node.js core modules (`http`, `https`, `readline`, `child_process`, `fs`). No `npm install` needed for core CLI!
+- **💬 Next.js web app**: A browser-based AI chat with Google Gemini, streaming responses, searchable local conversation history, file attachments, Markdown rendering, and responsive light/dark themes.
 - **🚀 First-Time Project Onboarding**: Interactive wizard checks your Node runtime, shell, and API credentials, prompts for your target project folder (with smart project detection), and sets up your workspace.
 - **📄 Codebase Scanner & `information.md` Context**: Inspects project files, dependencies, routes, and UI components to generate an `information.md` guide used when no `cortex.md` exists.
 - **🎨 Warm Terracotta TUI**: Elegant engineering terminal UI featuring warm terracotta styling, rounded cards, real-time response streaming, and side-by-side visual diffs.
@@ -34,6 +35,60 @@
 
 ## 🚀 Quick Start
 
+Cortex has two ways to use the same repository. Run the terminal assistant for local engineering work, or run the Next.js web app for conversational AI in your browser.
+
+### Web app (Next.js)
+
+Use Node.js 20.9 or newer for the web app.
+
+```bash
+git clone https://github.com/Deep-0210/cortex-cli.git
+cd cortex-cli
+npm install
+```
+
+Create a `.env.local` file in the repository root for the web app:
+
+```env
+GEMINI_API_KEY=your_google_gemini_api_key_here
+OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+OPENAI_MODEL=auto
+REASONING_EFFORT=low
+MONGODB_URI=mongodb://127.0.0.1:27017
+MONGODB_DB=cortex_chat
+```
+
+Use `GEMINI_API_KEYS` (comma-separated) to enable key rotation, and optionally set `GEMINI_MODELS` to a comma-separated list of Gemini model IDs available to your account.
+
+Start a local MongoDB instance or use a MongoDB Atlas connection string for `MONGODB_URI`. The web app defaults to the local MongoDB address when running outside Vercel. The database and conversations collection are created automatically as needed.
+
+The database integration test can also run against a local MongoDB instance. Set `MONGODB_TEST_URI` to its connection string and run `npm test`. The test creates and removes a uniquely named disposable database.
+
+```bash
+npm run web
+```
+
+Open [http://localhost:3000](http://localhost:3000). The browser app supports streaming replies, conversation history and search, new chats, rename and deletion, Markdown and copyable code, editing, regeneration, stopping replies, text/code attachments, conversation export, model selection, and light/dark themes. The question rail beside a conversation previews earlier questions on hover and jumps to their messages when clicked. Conversations are stored in MongoDB, and the latest 40 messages are used as conversation context.
+
+Each conversation receives a random UUID and its own `/c/<id>` address. Selecting a chat updates the URL, and reopening that URL in the same browser restores the conversation. An HTTP-only browser session cookie identifies the owner of each conversation. Chats remain private to that browser session unless an account system is added. Existing browser-stored chats are imported into MongoDB on first launch. Appearance and model preferences continue to be stored in the browser.
+
+For a production build:
+
+```bash
+npm run build
+npm run web:start
+```
+
+#### Deploy to Vercel
+
+Import this repository into Vercel, select the **Next.js** framework preset, and use the repository root as the project directory. Add the Gemini environment variables shown above, along with your MongoDB Atlas `MONGODB_URI` and optional `MONGODB_DB`, in the project's environment settings, then deploy. The Gemini API key and database connection string are used by server-side API routes. For a personal deployment, enable deployment protection to restrict access to your API quota.
+
+App metadata is defined in `app/layout.jsx`, the favicon in `app/icon.svg`, the main interface in `app/components/`, and the streaming server endpoints in `pages/api/`.
+
+### Terminal CLI
+
+The terminal assistant runs directly on Node.js 18 or newer and needs no dependencies installed to run from a clone. Follow the configuration and CLI commands below.
+
 ### 1. Prerequisites
 - **Node.js**: v18.0.0 or higher
 - **LLM Endpoint**: Local or remote OpenAI-compatible API (e.g. FreeLLMAPI, LM Studio, Ollama, OpenAI).
@@ -54,15 +109,28 @@ Configure your `.env` settings:
 ```env
 OPENAI_BASE_URL=http://localhost:3001/v1
 OPENAI_API_KEY=your_api_key_here
-OPENAI_MODEL=gpt-oss-120b
-REASONING_EFFORT=high
+OPENAI_MODEL=auto:fast
+REASONING_EFFORT=low
 
 # Target project workspace (relative or absolute path)
 WORKING_DIR=./portfolio
 
 MAX_TURNS=100
-MAX_RETRIES=10
+MAX_RETRIES=2
 ```
+
+Launch the CLI:
+
+```bash
+node cli.js
+```
+
+Alternatively, run `npm start`. Both commands start the terminal assistant.
+
+For a quick FreeLLMAPI check, run `npm run doctor` to time the model-list request.
+Then run `node cli.js --model auto:fast --effort low "Reply with OK"` to test a
+streamed reply using FreeLLMAPI's speed-oriented route. Existing model settings
+in your environment or `.env` override the built-in default.
 
 ---
 
@@ -153,8 +221,8 @@ node cli.js --doctor
 | `--scan` | | Deeply inspect project files, update `information.md` & exit | None |
 | `--info` | | Display current project context & architecture summary | None |
 | `--max-turns <n>` | `-m <n>` | Max autonomous tool iterations per prompt | `100` |
-| `--model <name>` | | Specify LLM model (e.g. `auto`, `gpt-oss-120b`, `gpt-4o`) | `.env` or `auto` |
-| `--effort <level>` | | Reasoning effort (`high`, `medium`, `low`, `none`, `off`) | `high` |
+| `--model <name>` | | Specify LLM model (e.g. `auto`, `gpt-oss-120b`, `gpt-4o`) | `.env` or `auto:fast` |
+| `--effort <level>` | | Reasoning effort (`high`, `medium`, `low`, `none`, `off`) | `low` |
 | `--dir <path>` | | Set target project working directory | Saved project or cwd |
 | `--url <endpoint>` | | Custom base URL for LLM endpoint | `http://localhost:3001/v1` |
 | `--confirm` | `-c` | Require approval for file changes, shell commands, and sensitive reads | On (default) |
@@ -217,7 +285,7 @@ Multi-line mode and interactive terminal controls are **active by default**:
 
 ## 📁 Project Memory (`cortex.md`)
 
-Run `/init` (or `/in`) to inspect the current project, or `/init "<path>"` to inspect another project. The generated `cortex.md` cites project files for the detected stack, package scripts, routes, local imports, and conventions. Use `/init --force` to replace an existing guide, or `node cli.js --dir "<path>" --init --force` from a shell. The scan runs locally and reports its coverage limits.
+Run `/init` (or `/in`) to create `cortex.md`. Cortex scans the project locally, then sends a bounded scan summary and the instructions in `init-prompt.md` to the selected model in one request. Edit that prompt to change how future memory files are written. Without an API key, Cortex writes the local scan guide. Use `/memory` to read the result. To regenerate an existing guide, run `/init --force` or `node cli.js --dir "<path>" --init --force`.
 
 `/scan` uses the same analyzer to write `information.md`, which you can read with `/info`. When `cortex.md` exists, it supplies the assistant's project context. Use `/memory` to view it.
 

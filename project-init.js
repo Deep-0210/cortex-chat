@@ -323,7 +323,7 @@ function analyzeProjectForInit(projectDir) {
   return { root, files, byPath, pkg, readme, description, descriptionSource, stack, routes, commands, modules, tests, topDirs, entrypoints, cliCommands, environmentVariables, sourceSections, readmeSections, skipped };
 }
 
-function generateProjectGuide(project, title = "project guide") {
+function generateProjectGuide(project, title = "project guide", { includeScriptBodies = true } = {}) {
   const { root, files, byPath, pkg, description, descriptionSource, stack, routes, commands, modules, tests, topDirs, entrypoints, cliCommands, environmentVariables, sourceSections, readmeSections, skipped } = project;
   const name = cleanInline(pkg?.name) || path.basename(root);
   const lines = [
@@ -349,7 +349,8 @@ function generateProjectGuide(project, title = "project guide") {
   if (commands.length) {
     lines.push("## Project commands", "", "Run each script from the directory containing its manifest.", "");
     for (const { manifest, runner, script, command } of commands.slice(0, 60)) {
-      lines.push(`- ${inlineCode(`${runner} run ${script}`)} → ${inlineCode(command)} (${inlineCode(manifest)})`);
+      const implementation = includeScriptBodies ? ` → ${inlineCode(command)}` : "";
+      lines.push(`- ${inlineCode(`${runner} run ${script}`)}${implementation} (${inlineCode(manifest)})`);
     }
     if (commands.length > 60) lines.push(`- ${commands.length - 60} additional scripts omitted from this summary.`);
     lines.push("");

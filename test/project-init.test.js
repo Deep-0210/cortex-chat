@@ -71,7 +71,10 @@ test("CLI init preserves an existing guide unless --force is given", (t) => {
   assert.equal(first.status, 1, first.stderr);
   assert.equal(fs.readFileSync(path.join(project.root, "cortex.md"), "utf8"), "Custom project instructions\n");
 
-  const second = spawnSync(process.execPath, [cli, "--dir", project.root, "--init", "--force"], { encoding: "utf8" });
+  project.write(".env", "");
+  const second = spawnSync(process.execPath, [cli, "--dir", project.root, "--init", "--force"], {
+    cwd: project.root, env: { ...process.env, OPENAI_API_KEY: "" }, encoding: "utf8"
+  });
   assert.equal(second.status, 0, second.stderr);
   assert.match(fs.readFileSync(path.join(project.root, "cortex.md"), "utf8"), /# fixture-app project guide/);
 });

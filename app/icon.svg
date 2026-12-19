@@ -1,0 +1,16 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .background { fill: #171717; }
+    .mark { color: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      .background { fill: #f5f5f5; }
+      .mark { color: #111111; }
+    }
+  </style>
+  <rect class="background" width="64" height="64" rx="19"/>
+  <g class="mark" transform="translate(8 8) scale(2)" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M19.25 5.65 15.25 2.9H9.1L3.4 8.6v6.8l5.7 5.7h6.15l4-2.75" stroke-width="2.6"/>
+    <path d="m9.2 8.1 4.35 3.9-4.35 3.9" stroke-width="2.45"/>
+    <rect x="16.5" y="13.3" width="4.8" height="2.65" rx=".65" fill="currentColor" stroke="none"/>
+  </g>
+</svg>
