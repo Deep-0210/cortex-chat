@@ -1,6 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
+  MODEL_OVERLOAD_COOLDOWN_MS,
+  MODEL_UNAVAILABLE_COOLDOWN_MS,
   isGoogleApiKey,
   maskApiKey,
   splitConfigList,
@@ -111,4 +113,44 @@ test("RotationPool.getPoolSummary reports ready accounts, cooling accounts, and 
     readyRoutes: 2,
     soonestCooldownSec: 45
   });
+});
+
+test("RotationPool.markModelOverload applies a short model-wide cooldown without shortening 404 cooldowns", () => {
+  const pool = new RotationPool({
+    keys: ["k1", "k2"],
+    models: ["m1", "m2"]
+  });
+  const now = 1_000_000;
+  pool.markModelOverload("m1", MODEL_OVERLOAD_COOLDOWN_MS, now);
+  assert.equal(pool.isPairCooling(0, "m1", now + 100), true);
+  assert.equal(pool.isPairCooling(1, "m1", now + 100), true);
+  assert.equal(pool.isPairCooling(0, "m1", now + MODEL_OVERLOAD_COOLDOWN_MS + 1), false);
+
+  const next = pool.selectNextAvailable(now + 100);
+  assert.deepEqual([next.apiKey, next.model], ["k1", "m2"]);
+
+  pool.markFailure(0, "m2", { disableModel: true }, now);
+  pool.markModelOverload("m2", 1_000, now + 500);
+  assert.equal(pool.isPairCooling(0, "m2", now + MODEL_UNAVAILABLE_COOLDOWN_MS - 1000), true);
+});
+
+test("RotationPool.getSoonestWaitMs filters by allowedModels and respects disabled keys", () => {
+  const pool = new RotationPool({
+    keys: ["k1", "k2"],
+    models: ["m1", "m2", "m3"]
+  });
+  const now = 1_000_000;
+  pool.markFailure(0, "m1", { cooldownMs: 10_000 }, now);
+  pool.markFailure(1, "m1", { cooldownMs: 25_000 }, now);
+  pool.markFailure(0, "m2", { cooldownMs: 4_000 }, now);
+  pool.markFailure(1, "m2", { cooldownMs: 8_000 }, now);
+
+  assert.equal(pool.getSoonestWaitMs(now, ["m1"]), 10_000);
+  assert.equal(pool.getSoonestWaitMs(now, ["m1", "m2"]), 4_000);
+  assert.equal(pool.getSoonestWaitMs(now, ["m3"]), 0);
+
+  pool.markFailure(0, "m1", { disableKey: true }, now);
+  assert.equal(pool.getSoonestWaitMs(now, ["m1"]), 25_000);
+  pool.markFailure(1, "m1", { disableKey: true }, now);
+  assert.equal(pool.getSoonestWaitMs(now, ["m1"]), null);
 });

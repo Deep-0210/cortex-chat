@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { Icon, IconLibrary } from "./icons";
 import ChatMessage, { AttachmentChip, IconButton } from "./chat-message";
-import { conversationRequest, messageContent, streamChat } from "./chat-stream";
+import { conversationRequest, healthRequest, messageContent, streamChat } from "./chat-stream";
 import SelectMenu from "./select-menu";
 import QuestionRail from "./question-rail";
 
@@ -27,6 +27,17 @@ const EFFORT_OPTIONS = [
   { value: "xhigh", label: "Maximum", icon: "network", description: "Extra-high reasoning effort" }
 ];
 const STANDARD_EFFORTS = ["none", "low", "medium", "high"];
+const MODEL_DISPLAY_NAMES = {
+  "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+  "gemini-3.6-flash": "Gemini 3.6 Flash",
+  "gemini-3.8-flash": "Gemini 3.8 Flash",
+  "gemini-helium": "Gemini Helium",
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen"
+};
+
+function formatModelDisplayName(model) {
+  return MODEL_DISPLAY_NAMES[model] || model;
+}
 
 function availableEfforts(model, health) {
   return (model === "auto" ? health?.autoEfforts : health?.modelDetails?.[model]?.efforts) || STANDARD_EFFORTS;
@@ -201,9 +212,7 @@ export default function ChatWorkspace({ author }) {
 
   async function loadHealth() {
     try {
-      const response = await fetch("/api/health", { cache: "no-store" });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      const result = await response.json();
+      const result = await healthRequest();
       setHealth(result);
       const savedModel = preferences.current.model;
       if (savedModel !== "auto" && !result.models?.includes(savedModel)) {
@@ -213,8 +222,8 @@ export default function ChatWorkspace({ author }) {
         const defaultEffort = result.defaultEffort === "off" ? "none" : result.defaultEffort;
         setEffort(EFFORT_OPTIONS.some((option) => option.value === defaultEffort) ? defaultEffort : "low");
       }
-    } catch {
-      setHealth({ error: "Could not reach the chat API" });
+    } catch (error) {
+      setHealth({ error: error.message || "Could not reach the chat API" });
     }
   }
 
@@ -259,16 +268,27 @@ export default function ChatWorkspace({ author }) {
 
   useEffect(() => {
     if (!activeId || !busy) return;
-    const timer = setInterval(async () => {
-      if (requests.current.has(activeId)) return;
-      try {
-        const { chat: stored } = await conversationRequest("/" + activeId);
-        if (!requests.current.has(activeId) && activeRef.current === activeId) mergeChat(stored);
-      } catch (error) {
-        if (error.status === 404 && activeRef.current === activeId) selectChat(null);
+    const controller = new AbortController();
+    let timer;
+    async function poll() {
+      if (!requests.current.has(activeId)) {
+        try {
+          const { chat: stored } = await conversationRequest("/" + activeId, { signal: controller.signal });
+          if (!controller.signal.aborted && !requests.current.has(activeId) && activeRef.current === activeId) {
+            mergeChat(stored);
+            setChatError("");
+          }
+        } catch (error) {
+          if (!controller.signal.aborted && activeRef.current === activeId && !requests.current.has(activeId)) {
+            if (error.status === 404) selectChat(null);
+            else setChatError(error.message);
+          }
+        }
       }
-    }, 1800);
-    return () => clearInterval(timer);
+      if (!controller.signal.aborted) timer = setTimeout(poll, 1800);
+    }
+    timer = setTimeout(poll, 1800);
+    return () => { clearTimeout(timer); controller.abort(); };
   }, [activeId, busy]);
 
   useEffect(() => {
@@ -566,7 +586,16 @@ export default function ChatWorkspace({ author }) {
           if (event === "thinking") return { activity: "Thinking…" };
           if (event === "meta" && payload.autoSelected) return { model: payload.autoSelected.model, activity: "Thinking…" };
           if (event === "model") return { model: payload.model, effort: payload.effort, activity: "Thinking…" };
-          if (event === "rotation") return { model: payload.toModel, activity: "Switching API route…" };
+          if (event === "retry") return {
+            model: payload.model || message.model,
+            activity: payload.status === 429 ? "Rate limited · waiting to retry…" : "Model busy · retrying…"
+          };
+          if (event === "rotation") return {
+            model: payload.toModel,
+            activity: payload.toModel && payload.toModel !== payload.fromModel
+              ? "Switching to " + formatModelDisplayName(payload.toModel) + "…"
+              : "Switching API route…"
+          };
           if (event === "steps" && Array.isArray(payload.steps)) return { steps: payload.steps, activity: "Working…" };
           if (event === "done") return {
             status: message.content ? "complete" : "error",
