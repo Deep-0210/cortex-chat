@@ -2,6 +2,14 @@
 import { Analytics } from "@vercel/analytics/next";
 import { getSiteUrl } from "./site-url.js";
 
+const shareImage = {
+  url: "/icon1.png",
+  width: 512,
+  height: 512,
+  type: "image/png",
+  alt: "Cortex logo"
+};
+
 export const metadata = {
   metadataBase: new URL(getSiteUrl()),
   title: "Cortex — Free AI Chat & Terminal CLI",
@@ -27,12 +35,14 @@ export const metadata = {
     description: "Free AI chat and terminal CLI to explore ideas, write, learn, and work with code using Google Gemini.",
     type: "website",
     siteName: "Cortex",
-    url: "/"
+    url: "/",
+    images: [shareImage]
   },
   twitter: {
     card: "summary",
     title: "Cortex — Free AI Chat & Terminal CLI",
-    description: "Free AI chat and terminal coding assistant, powered by Google Gemini."
+    description: "Free AI chat and terminal coding assistant, powered by Google Gemini.",
+    images: [shareImage]
   }
 };
 

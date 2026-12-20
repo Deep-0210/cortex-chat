@@ -1,11 +1,11 @@
 ﻿const { createHash, randomBytes } = require("node:crypto");
 const { MongoClient } = require("mongodb");
-const { handleChatRequest, loadWebConfig } = require("./web-chat");
+const { handleChatRequest, loadWebConfig, resolveChatSelection } = require("./web-chat");
 
 const COOKIE_NAME = "cortex_chat_session";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_CHAT_BYTES = 3800000;
-const GENERATION_TIMEOUT_MS = 120000;
+const GENERATION_TIMEOUT_MS = 315000;
 
 class ConversationError extends Error {
   constructor(status, message) {
@@ -69,12 +69,13 @@ function normalizeMessage(message) {
     if (Buffer.byteLength(JSON.stringify(result)) > 1800000) throw new ConversationError(413, "Message is too large.");
   } else {
     result.status = ["complete", "stopped", "error", "streaming"].includes(message.status) ? message.status : "complete";
-    for (const field of ["model", "activity", "error"]) {
+    for (const field of ["model", "effort", "activity", "error"]) {
       if (typeof message[field] === "string") result[field] = message[field].slice(0, 2000);
     }
-    for (const field of ["elapsedMs", "tokens"]) {
+    for (const field of ["elapsedMs", "tokens", "reasoningTokens"]) {
       if (Number.isFinite(message[field]) && message[field] >= 0) result[field] = message[field];
     }
+    if (message.reasoningTokensEstimated === true) result.reasoningTokensEstimated = true;
     if (Array.isArray(message.steps)) {
       result.steps = message.steps.filter((step) => step && typeof step.title === "string")
         .slice(0, 12).map((step) => ({
@@ -170,7 +171,7 @@ class ConversationStore {
     await this.collection.deleteMany({ owner });
   }
 
-  async begin(owner, id, input) {
+  async begin(owner, id, input, generationTimeoutMs = GENERATION_TIMEOUT_MS) {
     const doc = await this.get(owner, id);
     if (doc.revision !== input.revision || doc.generation) {
       throw new ConversationError(409, "This conversation changed or is generating in another tab. Reload it and try again.");
@@ -200,7 +201,7 @@ class ConversationStore {
     checkChatSize(messages, MAX_CHAT_BYTES - 600000);
     const updated = await this.collection.findOneAndUpdate(
       { _id: doc._id, owner, revision: doc.revision, generation: { $exists: false } },
-      { $set: { messages, updated: Date.now(), generation: { id: replyId, expiresAt: Date.now() + GENERATION_TIMEOUT_MS } }, $inc: { revision: 1 } },
+      { $set: { messages, updated: Date.now(), generation: { id: replyId, expiresAt: Date.now() + generationTimeoutMs } }, $inc: { revision: 1 } },
       { returnDocument: "after" }
     );
     if (!updated) throw new ConversationError(409, "This conversation changed in another tab. Please try again.");
@@ -225,7 +226,7 @@ async function getConversationStore(env = process.env) {
   const signature = uri + "\n" + database;
   const cache = globalThis.__cortexMongoConnection;
   if (cache?.signature === signature) return cache.promise;
-  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, maxPoolSize: 10 });
+  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, timeoutMS: 10000, maxPoolSize: 10 });
   const promise = client.connect().then(async () => {
     const collection = client.db(database).collection("conversations");
     await collection.createIndex({ owner: 1, updated: -1 });
@@ -309,6 +310,7 @@ function conversationContext(messages) {
 }
 
 async function handleStoredChat(req, res, options = {}) {
+  const requestStartedAt = Date.now();
   if (req.method !== "POST") return handleChatRequest(req, res, options.chatOptions);
   let accepted;
   let finalized = false;
@@ -323,22 +325,24 @@ async function handleStoredChat(req, res, options = {}) {
     }
     const config = options.chatOptions?.config || loadWebConfig();
     if (!config.keys.length) throw new ConversationError(503, "No API keys configured. Set GEMINI_API_KEY on the server.");
-    if (body.model && body.model !== "auto" && !config.models.includes(body.model)) {
-      throw new ConversationError(400, "The selected model is not configured on the server.");
-    }
+    const selection = resolveChatSelection(body, config);
+    if (selection.error) throw new ConversationError(400, selection.error);
     const store = options.store || await getConversationStore();
     const owner = getOwner(req, res);
-    accepted = await store.begin(owner, body.chatId, body);
+    accepted = await store.begin(owner, body.chatId, body, Math.min(GENERATION_TIMEOUT_MS, config.timeoutMs + 45000));
     const { reply, previous, revision, updated } = accepted;
-    req.body = { messages: conversationContext(previous), model: body.model, effort: body.effort };
+    req.body = { messages: conversationContext(previous), model: selection.requestedModel, effort: selection.effort };
     finish = async (event, data) => {
       if (finalized) return;
       if (event === "done") {
         reply.status = reply.content ? "complete" : "error";
         if (!reply.content) reply.error = "No answer was returned. Try regenerating the response.";
         reply.model = data.model || reply.model;
+        reply.effort = data.effort || reply.effort;
         reply.elapsedMs = data.elapsedMs;
         reply.tokens = data.usage?.hasReportedUsage ? data.usage.totalTokens : undefined;
+        reply.reasoningTokens = data.usage?.reasoningTokens;
+        reply.reasoningTokensEstimated = data.usage?.reasoningTokensEstimated;
       } else {
         reply.status = event === "stopped" ? "stopped" : "error";
         reply.error = event === "error" ? data.message || "Request failed. Please retry." : undefined;
@@ -350,12 +354,16 @@ async function handleStoredChat(req, res, options = {}) {
     };
     await handleChatRequest(req, res, {
       ...options.chatOptions,
-      config,
+      config: { ...config, timeoutMs: Math.max(1, config.timeoutMs - (Date.now() - requestStartedAt)) },
       started: { revision, updated },
       onEvent(event, payload) {
         if (event === "delta") reply.content += payload.text || "";
         if (event === "meta" && payload.autoSelected) reply.model = payload.autoSelected.model;
         if (event === "rotation") reply.model = payload.toModel;
+        if (event === "model") {
+          reply.model = payload.model;
+          reply.effort = payload.effort;
+        }
         if (event === "steps") reply.steps = payload.steps;
       },
       onFinish: finish

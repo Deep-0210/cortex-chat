@@ -35,6 +35,26 @@ test("app/robots.js, app/sitemap.js, and app/manifest.js generate valid SEO meta
   const manifestResult = manifest();
   assert.equal(manifestResult.start_url, "/");
   assert.equal(manifestResult.icons[0].src, "/icon.svg");
+  assert.ok(manifestResult.icons.some((icon) => icon.src === "/icon1.png" && icon.sizes === "512x512"));
+});
+
+test("Cortex publishes raster favicons and a share preview image", () => {
+  const appDir = path.join(rootDir, "app");
+  const favicon = fs.readFileSync(path.join(appDir, "favicon.ico"));
+  assert.equal(favicon.readUInt16LE(2), 1);
+  assert.ok(favicon.readUInt16LE(4) >= 2);
+
+  for (const [file, size] of [["icon1.png", 512], ["apple-icon.png", 180]]) {
+    const png = fs.readFileSync(path.join(appDir, file));
+    assert.equal(png.subarray(1, 4).toString(), "PNG");
+    assert.equal(png.readUInt32BE(16), size);
+    assert.equal(png.readUInt32BE(20), size);
+  }
+
+  const layout = fs.readFileSync(path.join(appDir, "layout.jsx"), "utf8");
+  assert.match(layout, /url: "\/icon1\.png"/);
+  assert.match(layout, /openGraph:\s*\{[\s\S]*?images: \[shareImage\]/);
+  assert.match(layout, /twitter:\s*\{[\s\S]*?images: \[shareImage\]/);
 });
 
 test("next.config.js enables compression and sets security + cache headers", async () => {

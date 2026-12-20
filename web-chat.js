@@ -15,14 +15,57 @@ const {
 } = require("./context");
 const { extractRateLimitInfo } = require("./tui");
 
-const DEFAULT_GOOGLE_MODELS = [
-  "gemini-3-flash-preview",
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
-  "gemini-helium",
-  "gemini-3.1-flash-lite",
-  "gemini-3.6-flash"
+const STANDARD_EFFORTS = ["none", "low", "medium", "high"];
+const ALL_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"];
+const DEFAULT_WEB_TIMEOUT_MS = 240000;
+const MAX_WEB_TIMEOUT_MS = 260000;
+// General-purpose text models verified against Gemini's model catalog.
+const GOOGLE_MODELS = [
+  { id: "gemini-3.5-flash-lite", description: "Fastest current Flash-Lite", minimal: true },
+  { id: "gemini-3.6-flash", description: "Balanced everyday tasks", minimal: true },
+  { id: "gemini-3.8-flash", description: "Coding and complex tasks" },
+  { id: "gemini-helium", description: "Fast Gemini 4 reasoning", minimal: true, xhigh: true },
+  { id: "gemini-4-hydrogen", description: "Advanced Gemini 4 reasoning", xhigh: true },
+  { id: "gemini-4-neon", description: "Advanced reasoning · paid API tier", paidOnly: true, xhigh: true },
+  { id: "gemini-4-carbon", description: "Highest-capability reasoning · paid API tier", paidOnly: true }
 ];
+const GOOGLE_MODEL_ALIASES = {
+  "gemini-4-helium": "gemini-helium",
+  "gemini-3.5-flash": "gemini-3.6-flash",
+  "gemini-3.7-flash": "gemini-3.8-flash",
+  "gemini-4-argon": "gemini-4-carbon"
+};
+
+function isOlderGeminiModel(model) {
+  const version = model.match(/^gemini-(\d+)(?:\.(\d+))?(?:-|$)/i);
+  if (!version) return false;
+  const major = Number(version[1]);
+  const minor = Number(version[2] || 0);
+  return major < 3 || (major === 3 && minor < 5);
+}
+
+function canonicalModel(model, config) {
+  return isGoogleGeminiEndpoint(config.baseUrl) && Object.hasOwn(GOOGLE_MODEL_ALIASES, model)
+    ? GOOGLE_MODEL_ALIASES[model] : model;
+}
+
+function reasoningEfforts(model, config) {
+  if (!isGoogleGeminiEndpoint(config.baseUrl)) return STANDARD_EFFORTS;
+  const details = GOOGLE_MODELS.find((entry) => entry.id === model);
+  if (!details) return STANDARD_EFFORTS;
+  return ALL_EFFORTS.filter((effort) => effort === "minimal" ? details.minimal : effort === "xhigh" ? details.xhigh : true);
+}
+
+function applyReasoning(payload, effort, config) {
+  delete payload.reasoning_effort;
+  delete payload.extra_body;
+  if (effort === "none") return;
+  if (isGoogleGeminiEndpoint(config.baseUrl) && GOOGLE_MODELS.some((entry) => entry.id === payload.model)) {
+    payload.extra_body = { google: { thinking_config: { thinking_level: effort } } };
+  } else {
+    payload.reasoning_effort = effort;
+  }
+}
 
 const CHAT_SYSTEM_PROMPT = "You are Cortex, a helpful AI assistant. Answer questions clearly and accurately, help with writing, learning, reasoning, and code, and use Markdown when helpful.";
 const WEB_SYSTEM_PROMPT = CHAT_SYSTEM_PROMPT + " Use 'update_steps' for 3+ step plans and 'fetch_url' only when the user asks to read a public http/https URL.";
@@ -126,25 +169,34 @@ function loadWebConfig(env = process.env, rootDir = __dirname) {
     (!env.OPENAI_BASE_URL && !env.OPENAI_MODEL ? (fileValues.get("OPENAI_MODELS") || fileValues.get("GEMINI_MODELS") || fileValues.get("MODEL_FALLBACKS") || "") : "")
   );
 
-  const defaultModel = env.OPENAI_MODEL || fileValues.get("OPENAI_MODEL") || (isGoogleGeminiEndpoint(baseUrl) ? "auto" : "auto:fast");
-  const concreteConfigured = configuredModels.filter((m) => m && m !== "auto");
-  const models = concreteConfigured.length
-    ? concreteConfigured
-    : isGoogleGeminiEndpoint(baseUrl)
-      ? DEFAULT_GOOGLE_MODELS
-      : [defaultModel === "auto" ? "gemini-3-flash-preview" : defaultModel];
+  const google = isGoogleGeminiEndpoint(baseUrl);
+  let defaultModel = env.OPENAI_MODEL || fileValues.get("OPENAI_MODEL") || (google ? "auto" : "auto:fast");
+  if (google && (defaultModel.startsWith("auto:") || isOlderGeminiModel(defaultModel))) defaultModel = "auto";
+  defaultModel = canonicalModel(defaultModel, { baseUrl });
+  const concreteConfigured = configuredModels.filter((model) => model && model !== "auto")
+    .map((model) => canonicalModel(model, { baseUrl }))
+    .filter((model) => !google || !isOlderGeminiModel(model));
+  const configured = dedupePreserveOrder([...(defaultModel === "auto" ? [] : [defaultModel]), ...concreteConfigured]);
+  const models = google
+    ? dedupePreserveOrder([...GOOGLE_MODELS.map((entry) => entry.id), ...configured])
+    : (configured.length ? configured : ["gemini-3-flash-preview"]);
+  const autoModels = google
+    ? dedupePreserveOrder([...configured, ...GOOGLE_MODELS.filter((entry) => !entry.paidOnly).map((entry) => entry.id)])
+    : models;
 
-  const effort = env.OPENAI_EFFORT || env.REASONING_EFFORT || fileValues.get("OPENAI_EFFORT") || fileValues.get("REASONING_EFFORT") || "low";
-  const timeoutMs = Number(env.OPENAI_TIMEOUT_MS || fileValues.get("OPENAI_TIMEOUT_MS") || 50000);
+  const configuredEffort = env.OPENAI_EFFORT || env.REASONING_EFFORT || fileValues.get("OPENAI_EFFORT") || fileValues.get("REASONING_EFFORT") || "low";
+  const effort = configuredEffort === "off" ? "none" : (ALL_EFFORTS.includes(configuredEffort) ? configuredEffort : "low");
+  const timeoutMs = Number(env.WEB_CHAT_TIMEOUT_MS || fileValues.get("WEB_CHAT_TIMEOUT_MS") || env.OPENAI_TIMEOUT_MS || fileValues.get("OPENAI_TIMEOUT_MS") || DEFAULT_WEB_TIMEOUT_MS);
   const maxRetries = Number(env.MAX_RETRIES ?? fileValues.get("MAX_RETRIES") ?? 2);
 
   return {
     keys,
     baseUrl,
     defaultModel,
-    models: dedupePreserveOrder([...(defaultModel === "auto" ? [] : [defaultModel]), ...models]),
+    models,
+    autoModels,
     effort,
-    timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : 50000,
+    timeoutMs: Number.isSafeInteger(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, MAX_WEB_TIMEOUT_MS) : DEFAULT_WEB_TIMEOUT_MS,
     maxRetries: Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 2
   };
 }
@@ -176,7 +228,7 @@ function isPrivateOrLocalHost(hostname) {
   return false;
 }
 
-async function executeWebTool(name, params, emit) {
+async function executeWebTool(name, params, emit, signal) {
   if (name === "update_steps") {
     const validStatuses = new Set(["pending", "in_progress", "done", "skipped", "failed"]);
     const steps = (params.steps || [])
@@ -201,7 +253,8 @@ async function executeWebTool(name, params, emit) {
       return { success: false, error: "Refusing to fetch private or local network addresses." };
     }
     try {
-      const res = await fetch(parsed.href, { signal: AbortSignal.timeout(10000) });
+      const timeoutSignal = AbortSignal.timeout(10000);
+      const res = await fetch(parsed.href, { signal: typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal });
       const text = await res.text();
       if (!res.ok) return { success: false, error: `HTTP ${res.status}` };
       const cleaned = text
@@ -297,6 +350,19 @@ function publicErrorMessage(message, keys) {
   return text;
 }
 
+function resolveChatSelection(body, config) {
+  const requestedModel = canonicalModel(typeof body.model === "string" && body.model.trim() ? body.model.trim() : config.defaultModel, config);
+  const requestedEffort = typeof body.effort === "string" && body.effort.trim() ? body.effort.trim() : config.effort;
+  const effort = requestedEffort === "off" ? "none" : requestedEffort;
+  if (requestedModel !== "auto" && !config.models.includes(requestedModel)) {
+    return { error: "The selected model is not configured on the server." };
+  }
+  const eligibleModels = requestedModel === "auto" ? (config.autoModels || config.models) : [requestedModel];
+  const allowedModels = eligibleModels.filter((model) => reasoningEfforts(model, config).includes(effort));
+  if (!allowedModels.length) return { error: "The selected reasoning level is unavailable for this model." };
+  return { requestedModel, effort, allowedModels };
+}
+
 function handleHealthRequest(_req, res, options = {}) {
   const config = options.config || loadWebConfig(options.env || process.env);
   const pool = options.pool || getSharedPool(config);
@@ -306,7 +372,13 @@ function handleHealthRequest(_req, res, options = {}) {
     keyCount: config.keys.length,
     defaultModel: config.defaultModel,
     defaultEffort: config.effort,
+    requestTimeoutMs: config.timeoutMs,
+    autoEfforts: ALL_EFFORTS.filter((effort) => (config.autoModels || config.models).some((model) => reasoningEfforts(model, config).includes(effort))),
     models: config.models,
+    modelDetails: Object.fromEntries(config.models.map((model) => [model, {
+      ...(isGoogleGeminiEndpoint(config.baseUrl) ? { description: GOOGLE_MODELS.find((entry) => entry.id === model)?.description } : {}),
+      efforts: reasoningEfforts(model, config)
+    }])),
     poolSummary: pool.getPoolSummary()
   });
 }
@@ -343,33 +415,53 @@ async function handleChatRequest(req, res, options = {}) {
   }
 
   const pool = options.pool || getSharedPool(config);
-  const requestedModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : config.defaultModel;
-  const effort = typeof body.effort === "string" && body.effort.trim() ? body.effort.trim() : config.effort;
-  if (requestedModel !== "auto" && !config.models.includes(requestedModel)) {
-    sendJson(res, 400, { error: "The selected model is not configured on the server." });
+  const providerFetch = options.fetch || fetch;
+  const { requestedModel, effort, allowedModels, error: selectionError } = resolveChatSelection(body, config);
+  if (selectionError) {
+    sendJson(res, 400, { error: selectionError });
     return;
   }
   const lastUserPrompt = sanitized[sanitized.length - 1].content;
   const useWebTools = needsWebTools(lastUserPrompt);
 
+  if (res.destroyed || res.writableEnded) {
+    await options.onFinish?.("stopped", {});
+    return;
+  }
+
   res.writeHead(200, {
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
-    "Connection": "keep-alive"
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no"
   });
 
   const startedAt = Date.now();
   const abortController = new AbortController();
-  const onClose = () => abortController.abort();
+  let disconnected = false;
+  let timedOut = false;
+  const onClose = () => {
+    disconnected = true;
+    abortController.abort();
+  };
   res.on("close", onClose);
+  if (res.destroyed || res.writableEnded) onClose();
   res.flushHeaders?.();
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    abortController.abort();
+  }, config.timeoutMs);
+  const heartbeat = setInterval(() => {
+    if (!disconnected && !res.writableEnded) res.write(": keep-alive\n\n");
+  }, 10000);
   const emit = (event, data) => {
     options.onEvent?.(event, data);
-    if (!abortController.signal.aborted && !res.writableEnded) sendSse(res, event, data);
+    if (!disconnected && !res.writableEnded) sendSse(res, event, data);
   };
   let finished = false;
   const finish = async (event, data) => {
     finished = true;
+    clearTimeout(timeout);
     try {
       const saved = await options.onFinish?.(event, data);
       emit(event, { ...data, ...saved });
@@ -380,17 +472,17 @@ async function handleChatRequest(req, res, options = {}) {
   };
 
   try {
+    abortController.signal.throwIfAborted();
     if (options.started) emit("chat", options.started);
     const isAuto = requestedModel === "auto" && !supportsAutoEndpointFallback(config.baseUrl, config.keys[0]);
+    let activeModelUsed = requestedModel === "auto" ? allowedModels[0] : requestedModel;
     if (isAuto) {
-      const decision = selectAutoModelForPrompt(lastUserPrompt, pool.models, { historyLength: sanitized.length + 1 });
-      pool.setActiveModel(decision.model);
+      const decision = selectAutoModelForPrompt(lastUserPrompt, allowedModels, { historyLength: sanitized.length + 1, reasoningEffort: effort });
+      activeModelUsed = decision.model;
       emit("meta", {
         autoSelected: decision,
         keyCount: config.keys.length
       });
-    } else if (requestedModel !== "auto") {
-      pool.setActiveModel(requestedModel);
     }
 
     const sessionMessages = [
@@ -400,19 +492,18 @@ async function handleChatRequest(req, res, options = {}) {
 
     const usageTotals = { promptTokens: 0, completionTokens: 0, totalTokens: 0, hasReportedUsage: false };
     let rateLimit = null;
-    let activeModelUsed = isAuto ? pool.getActiveModel() : requestedModel;
     let turnsUsed = 0;
     const maxWebTurns = 3;
 
     while (turnsUsed < maxWebTurns) {
       abortController.signal.throwIfAborted();
       turnsUsed++;
-      if (activeModelUsed !== "auto") pool.setActiveModel(activeModelUsed);
-      const candidate = pool.selectNextAvailable() || {
-        keyIndex: pool.activeKeyIndex,
-        apiKey: pool.getActiveKey() || config.keys[0],
-        model: isAuto ? pool.getActiveModel() : requestedModel
-      };
+      pool.setActiveModel(activeModelUsed);
+      const candidate = pool.selectNextAvailable(Date.now(), allowedModels);
+      if (!candidate) {
+        await finish("error", { status: 429, message: "All API routes for the selected model or reasoning level are unavailable. Try again later or choose another model." });
+        return;
+      }
       let reqKeyIdx = candidate.keyIndex;
       let reqKey = candidate.apiKey;
       let reqModel = candidate.model || config.models[0];
@@ -424,39 +515,50 @@ async function handleChatRequest(req, res, options = {}) {
         messages: prepareOutgoingMessages(sessionMessages)
       };
       if (useWebTools) payload.tools = WEB_TOOLS_DEFINITIONS;
-      if (effort && effort !== "off" && effort !== "none") payload.reasoning_effort = effort;
+      applyReasoning(payload, effort, config);
+      emit("model", { model: reqModel, effort });
 
       let upstream = null;
       let rotations = 0;
       let retries = 0;
+      let lastStatus = 502;
       let lastErrText = "";
-      const maxRotations = Math.max(1, pool.keys.length * pool.models.length);
+      const maxRotations = Math.max(1, pool.keys.length * allowedModels.length);
 
       while (retries <= config.maxRetries) {
         abortController.signal.throwIfAborted();
-        const timeoutSignal = AbortSignal.timeout(config.timeoutMs);
-        const signal = typeof AbortSignal.any === "function"
-          ? AbortSignal.any([abortController.signal, timeoutSignal])
-          : timeoutSignal;
-
-        upstream = await fetch(`${config.baseUrl}/chat/completions`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${reqKey}` },
-          body: JSON.stringify(payload),
-          signal
-        });
-
-        if (upstream.ok) break;
-
-        lastErrText = (await upstream.text().catch(() => "")).slice(0, 500);
-        const failure = classifyRotationFailure(upstream.status, lastErrText);
+        try {
+          upstream = await providerFetch(`${config.baseUrl}/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${reqKey}` },
+            body: JSON.stringify(payload),
+            signal: abortController.signal
+          });
+          if (upstream.ok) break;
+          lastStatus = upstream.status;
+          lastErrText = (await upstream.text()).slice(0, 500);
+        } catch (error) {
+          abortController.signal.throwIfAborted();
+          upstream = null;
+          lastStatus = 502;
+          lastErrText = error.message || "Could not reach the model provider.";
+        }
+        let failure = classifyRotationFailure(lastStatus, lastErrText);
+        if (isGoogleGeminiEndpoint(config.baseUrl)) {
+          if (lastStatus === 400 && /api_key_invalid|api key not valid/i.test(lastErrText)) {
+            failure = { rotate: true, disableKey: true, disableModel: false, reason: "API key rejected (HTTP 400)" };
+          } else if (lastStatus === 403 && failure.disableKey && !/api_key_invalid|api key not valid|invalid api key|api key expired/i.test(lastErrText)) {
+            // Model-specific permissions and billing restrictions must not disable a key for other models.
+            failure = { rotate: true, disableKey: false, disableModel: false, reason: "Model access refused (HTTP 403)" };
+          }
+        }
         if (failure.rotate && rotations < maxRotations) {
-          const retryAfter = upstream.headers.get("retry-after");
+          const retryAfter = upstream?.headers.get("retry-after");
           const headerMs = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : 0;
           const cooldownMs = (failure.disableKey || failure.disableModel) ? 0 : (headerMs || DEFAULT_COOLDOWN_MS);
           pool.markFailure(reqKeyIdx, reqModel, { cooldownMs, disableKey: failure.disableKey, disableModel: failure.disableModel });
           pool.setActiveModel(reqModel);
-          const next = pool.selectNextAvailable();
+          const next = pool.selectNextAvailable(Date.now(), allowedModels);
           if (next && (next.keyIndex !== reqKeyIdx || next.model !== reqModel)) {
             rotations++;
             emit("rotation", {
@@ -470,16 +572,18 @@ async function handleChatRequest(req, res, options = {}) {
             reqKey = next.apiKey;
             reqModel = next.model;
             payload.model = next.model;
+            applyReasoning(payload, effort, config);
+            emit("model", { model: reqModel, effort });
             continue;
           }
-          if (failure.disableKey) break;
         }
+        if (!failure.rotate || lastStatus < 500 || failure.disableKey || failure.disableModel) break;
         retries++;
         if (retries > config.maxRetries) break;
       }
 
       if (!upstream || !upstream.ok) {
-        await finish("error", { status: upstream?.status || 502, message: publicErrorMessage(lastErrText || `Upstream error (${upstream?.status || 502})`, config.keys) });
+        await finish("error", { status: lastStatus, message: publicErrorMessage(lastErrText || `Upstream error (${lastStatus})`, config.keys) });
         return;
       }
 
@@ -534,14 +638,25 @@ async function handleChatRequest(req, res, options = {}) {
           usageTotals.promptTokens += Number.isFinite(pTok) ? pTok : 0;
           usageTotals.completionTokens += Number.isFinite(cTok) ? cTok : 0;
           usageTotals.totalTokens += tTok;
+          let reasoning = reportedUsage.completion_tokens_details?.reasoning_tokens ?? reportedUsage.reasoning_tokens;
+          if (reasoning == null && isGoogleGeminiEndpoint(config.baseUrl) &&
+            (reportedUsage.prompt_tokens ?? reportedUsage.input_tokens) != null &&
+            (reportedUsage.completion_tokens ?? reportedUsage.output_tokens) != null && reportedUsage.total_tokens != null &&
+            Number.isFinite(pTok) && Number.isFinite(cTok)) {
+            reasoning = Math.max(0, tTok - pTok - cTok - (Number(reportedUsage.tool_use_prompt_tokens) || 0));
+            usageTotals.reasoningTokensEstimated = true;
+          }
+          if (Number.isFinite(reasoning) && reasoning >= 0) usageTotals.reasoningTokens = (usageTotals.reasoningTokens || 0) + reasoning;
         }
       }
 
       const toolCalls = [...toolCallsMap.entries()].sort(([a], [b]) => a - b).map(([, c]) => c).filter((c) => c.function?.name);
+      abortController.signal.throwIfAborted();
       if (!toolCalls.length) {
         await finish("done", {
           elapsedMs: Date.now() - startedAt,
           model: activeModelUsed,
+          effort,
           activeKey: reqKeyIdx + 1,
           turnsUsed,
           usage: usageTotals,
@@ -554,28 +669,35 @@ async function handleChatRequest(req, res, options = {}) {
 
       sessionMessages.push({ role: "assistant", content: replyText || null, tool_calls: toolCalls });
       for (const tc of toolCalls) {
+        abortController.signal.throwIfAborted();
         let args = {};
         try { args = JSON.parse(tc.function.arguments || "{}"); } catch {}
-        const result = await executeWebTool(tc.function.name, args, emit);
+        const result = await executeWebTool(tc.function.name, args, emit, abortController.signal);
         sessionMessages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(result) });
       }
     }
 
+    abortController.signal.throwIfAborted();
     await finish("done", {
       elapsedMs: Date.now() - startedAt,
       model: activeModelUsed,
+      effort,
       turnsUsed,
       usage: usageTotals,
       rateLimit,
       poolSummary: pool.getPoolSummary()
     });
   } catch (err) {
-    if (!abortController.signal.aborted) {
+    if (timedOut && !disconnected) {
+      await finish("error", { status: 504, message: "The model did not finish within the chat time limit. Try a lower reasoning level or a shorter prompt." });
+    } else if (!disconnected) {
       await finish("error", { status: 500, message: publicErrorMessage(err.message, config.keys) });
     } else {
       res.end();
     }
   } finally {
+    clearTimeout(timeout);
+    clearInterval(heartbeat);
     res.removeListener("close", onClose);
     if (!finished) {
       try {
@@ -587,6 +709,7 @@ async function handleChatRequest(req, res, options = {}) {
 
 module.exports = {
   loadWebConfig,
+  resolveChatSelection,
   isPrivateOrLocalHost,
   handleHealthRequest,
   handleChatRequest

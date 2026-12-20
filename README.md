@@ -54,11 +54,14 @@ GEMINI_API_KEY=your_google_gemini_api_key_here
 OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
 OPENAI_MODEL=auto
 REASONING_EFFORT=low
+WEB_CHAT_TIMEOUT_MS=240000
 MONGODB_URI=mongodb://127.0.0.1:27017
 MONGODB_DB=cortex_chat
 ```
 
-Use `GEMINI_API_KEYS` (comma-separated) to enable key rotation, and optionally set `GEMINI_MODELS` to a comma-separated list of Gemini model IDs available to your account.
+Use `GEMINI_API_KEYS` (comma-separated) to enable key rotation. The web model picker includes Gemini 3.5 and newer text chat models, ordered from lightweight to advanced reasoning. The optional `GEMINI_MODELS` list adds supported configured models to the available automatic routes. Paid-only models are labeled in the picker and are used automatically only if explicitly configured. Model catalog visibility does not guarantee quota or access on a particular API key. Selecting a specific model keeps that model during key rotation.
+
+Reasoning options depend on the selected model, ranging from minimal to extra-high where supported. Cortex sends Gemini's native thinking level and displays the applied level, response duration, and thinking tokens. If the provider omits a dedicated reasoning-token count, Cortex estimates it from reported usage. Auto mode also takes the requested reasoning effort into account when choosing a model. See [Google's model catalog](https://ai.google.dev/gemini-api/docs/models) and [thinking settings](https://ai.google.dev/gemini-api/docs/thinking).
 
 Start a local MongoDB instance or use a MongoDB Atlas connection string for `MONGODB_URI`. The web app defaults to the local MongoDB address when running outside Vercel. The database and conversations collection are created automatically as needed.
 
@@ -68,7 +71,7 @@ The database integration test can also run against a local MongoDB instance. Set
 npm run web
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The browser app supports streaming replies, conversation history and search, new chats, rename and deletion, Markdown and copyable code, editing, regeneration, stopping replies, text/code attachments, conversation export, model selection, and light/dark themes. The question rail beside a conversation previews earlier questions on hover and jumps to their messages when clicked. Conversations are stored in MongoDB, and the latest 40 messages are used as conversation context.
+Open [http://localhost:3000](http://localhost:3000). The browser app supports streaming replies, conversation history and search, new chats, rename and deletion, Markdown and copyable code, editing, regeneration, stopping replies, text/code attachments, conversation export, model selection, and light/dark themes. On desktop, laptop, and tablet layouts, the question rail previews earlier questions on hover or tap and jumps to their messages when clicked or tapped. The rail is hidden at phone-sized widths of 600px or less. Conversations are stored in MongoDB, and the latest 40 messages are used as conversation context.
 
 Each conversation receives a random UUID and its own `/c/<id>` address. Selecting a chat updates the URL, and reopening that URL in the same browser restores the conversation. An HTTP-only browser session cookie identifies the owner of each conversation. Chats remain private to that browser session unless an account system is added. Existing browser-stored chats are imported into MongoDB on first launch. Appearance and model preferences continue to be stored in the browser.
 
@@ -83,7 +86,9 @@ npm run web:start
 
 Import this repository into Vercel, select the **Next.js** framework preset, and use the repository root as the project directory. Add the Gemini environment variables shown above, along with your MongoDB Atlas `MONGODB_URI` and optional `MONGODB_DB`, in the project's environment settings, then deploy. The Gemini API key and database connection string are used by server-side API routes. For a personal deployment, enable deployment protection to restrict access to your API quota.
 
-App metadata is defined in `app/layout.jsx`, the favicon in `app/icon.svg`, the main interface in `app/components/`, and the streaming server endpoints in `pages/api/`.
+Enable Fluid Compute under the project's Functions settings for the chat route's 300-second maximum duration. By default the web chat has a 240-second generation deadline across model requests, retries, and tool turns, leaving time for MongoDB persistence. `WEB_CHAT_TIMEOUT_MS` can override this (up to 260000 ms). If unset, an existing `OPENAI_TIMEOUT_MS` setting is honored. The chat streams keep-alive events during longer reasoning and saves an error or partial response when the deadline is reached. See [Vercel function duration limits](https://vercel.com/docs/functions/configuring-functions/duration).
+
+App metadata is defined in `app/layout.jsx`. The Cortex logo is available as a theme-aware SVG, a standard ICO favicon, an Apple touch icon, and a PNG used for social link previews. The main interface lives in `app/components/` and the streaming server endpoints in `pages/api/`.
 
 ### Terminal CLI
 

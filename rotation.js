@@ -93,6 +93,8 @@ const TIER_PREFERENCES = {
     "gemini-2.5-flash-lite"
   ],
   flash: [
+    "gemini-3.6-flash",
+    "gemini-helium",
     "gemini-3-flash-preview",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
@@ -102,7 +104,9 @@ const TIER_PREFERENCES = {
     "gemini-2.5-flash"
   ],
   pro: [
+    "gemini-helium",
     "gemini-4-helium",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.1-pro-preview",
     "gemini-4-carbon",
@@ -116,7 +120,7 @@ const TIER_PREFERENCES = {
 /**
  * Pick the best concrete model from availableModels for a given user prompt.
  */
-function selectAutoModelForPrompt(promptText, availableModels = [], { historyLength = 1 } = {}) {
+function selectAutoModelForPrompt(promptText, availableModels = [], { historyLength = 1, reasoningEffort } = {}) {
   const models = dedupePreserveOrder(availableModels.filter((m) => m && m !== "auto"));
   if (!models.length) return { model: "gemini-3-flash-preview", tier: "flash", reason: "default" };
 
@@ -131,7 +135,10 @@ function selectAutoModelForPrompt(promptText, availableModels = [], { historyLen
   let tier = "flash";
   let reason = "standard task";
 
-  if (heavySignals.test(text) || text.length > 600 || lineCount > 12 || historyLength > 14) {
+  if (reasoningEffort === "high" || reasoningEffort === "xhigh") {
+    tier = "pro";
+    reason = "high reasoning effort";
+  } else if (heavySignals.test(text) || text.length > 600 || lineCount > 12 || historyLength > 14) {
     tier = "pro";
     reason = text.length > 600 || lineCount > 12 ? "large or multi-line task" : "complex reasoning/engineering";
   } else if (text.length <= 120 && lineCount <= 2 && (liteSignals.test(lower) || !codingSignals.test(text))) {
@@ -240,12 +247,13 @@ class RotationPool {
    * 2. If all keys are cooling/disabled on the active model, switch to the next model starting from key #1.
    * Returns null if every (key, model) pair is currently cooling or disabled.
    */
-  selectNextAvailable(now = Date.now()) {
+  selectNextAvailable(now = Date.now(), allowedModels = this.models) {
     if (!this.keys.length || !this.models.length) return null;
 
     for (let mOffset = 0; mOffset < this.models.length; mOffset++) {
       const mIdx = (this.activeModelIndex + mOffset) % this.models.length;
       const model = this.models[mIdx];
+      if (!allowedModels.includes(model)) continue;
       const startKey = mOffset === 0 ? this.activeKeyIndex : 0;
       for (let kOffset = 0; kOffset < this.keys.length; kOffset++) {
         const kIdx = (startKey + kOffset) % this.keys.length;
