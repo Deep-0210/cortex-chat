@@ -5,7 +5,7 @@ const { handleChatRequest, loadWebConfig, resolveChatSelection } = require("./we
 const COOKIE_NAME = "cortex_chat_session";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_CHAT_BYTES = 3800000;
-const GENERATION_TIMEOUT_MS = 315000;
+const GENERATION_LEASE_MS = 45000;
 
 class ConversationError extends Error {
   constructor(status, message) {
@@ -95,7 +95,9 @@ function checkChatSize(messages, limit = MAX_CHAT_BYTES) {
 
 function publicChat(doc, includeMessages = true) {
   const result = { id: doc.id, title: doc.title, updated: doc.updated, revision: doc.revision };
-  if (includeMessages) result.messages = doc.messages;
+  if (includeMessages) result.messages = doc.messages.map((message) =>
+    message.status === "streaming" && message.activity === "Connecting…"
+      ? { ...message, activity: "Waiting for response…" } : message);
   return result;
 }
 
@@ -125,9 +127,13 @@ class ConversationStore {
     let doc = await this.collection.findOne({ _id, owner });
     if (!doc) throw new ConversationError(404, "Conversation not found.");
     if (doc.generation && doc.generation.expiresAt <= Date.now()) {
-      const messages = doc.messages.map((message) => message.id === doc.generation.id
-        ? { ...message, status: "stopped" } : message);
-      await this.collection.updateOne({ _id, owner, "generation.id": doc.generation.id }, {
+      const messages = doc.messages.map((message) => {
+        if (message.id !== doc.generation.id) return message;
+        const reply = { ...message, status: "error", error: "The response was interrupted. You can regenerate it." };
+        delete reply.activity;
+        return reply;
+      });
+      await this.collection.updateOne({ _id, owner, "generation.id": doc.generation.id, "generation.expiresAt": { $lte: Date.now() } }, {
         $set: { messages }, $unset: { generation: "" }, $inc: { revision: 1 }
       });
       doc = await this.collection.findOne({ _id, owner });
@@ -171,7 +177,7 @@ class ConversationStore {
     await this.collection.deleteMany({ owner });
   }
 
-  async begin(owner, id, input, generationTimeoutMs = GENERATION_TIMEOUT_MS) {
+  async begin(owner, id, input, generationTimeoutMs = GENERATION_LEASE_MS) {
     const doc = await this.get(owner, id);
     if (doc.revision !== input.revision || doc.generation) {
       throw new ConversationError(409, "This conversation changed or is generating in another tab. Reload it and try again.");
@@ -195,7 +201,7 @@ class ConversationStore {
     } else {
       throw new ConversationError(400, "Invalid conversation operation.");
     }
-    const reply = { id: replyId, role: "assistant", content: "", status: "streaming", activity: "Connecting…" };
+    const reply = { id: replyId, role: "assistant", content: "", status: "streaming", activity: "Preparing response…" };
     const messages = [...previous, reply];
     if (new Set(messages.map((message) => message.id)).size !== messages.length) throw new ConversationError(400, "Duplicate message IDs.");
     checkChatSize(messages, MAX_CHAT_BYTES - 600000);
@@ -206,6 +212,17 @@ class ConversationStore {
     );
     if (!updated) throw new ConversationError(409, "This conversation changed in another tab. Please try again.");
     return { previous, reply, revision: updated.revision, updated: updated.updated };
+  }
+
+  async saveProgress(owner, id, reply) {
+    const normalized = normalizeMessage(reply);
+    const now = Date.now();
+    const result = await this.collection.updateOne(
+      { _id: chatKey(owner, id), owner, "generation.id": normalized.id, "generation.expiresAt": { $gt: now }, "messages.id": normalized.id },
+      { $set: { "messages.$[reply]": normalized, "generation.expiresAt": now + GENERATION_LEASE_MS } },
+      { arrayFilters: [{ "reply.id": normalized.id }] }
+    );
+    return result.matchedCount === 1;
   }
 
   async finish(owner, id, reply) {
@@ -225,7 +242,10 @@ async function getConversationStore(env = process.env) {
   const database = env.MONGODB_DB || "cortex_chat";
   const signature = uri + "\n" + database;
   const cache = globalThis.__cortexMongoConnection;
-  if (cache?.signature === signature) return cache.promise;
+  if (cache?.signature === signature) {
+    const cached = await cache.promise;
+    return cached?.collection ? new ConversationStore(cached.collection) : cached;
+  }
   const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, timeoutMS: 10000, maxPoolSize: 10 });
   const promise = client.connect().then(async () => {
     const collection = client.db(database).collection("conversations");
@@ -295,6 +315,18 @@ async function handleConversationRequest(req, res, options = {}) {
   }
 }
 
+const MODEL_DISPLAY_NAMES = {
+  "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+  "gemini-3.6-flash": "Gemini 3.6 Flash",
+  "gemini-3.8-flash": "Gemini 3.8 Flash",
+  "gemini-helium": "Gemini Helium",
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen"
+};
+
+function formatModelDisplayName(model) {
+  return MODEL_DISPLAY_NAMES[model] || model;
+}
+
 function conversationContext(messages) {
   const context = messages
     .filter((message) => message.role === "user" || (message.content && message.status !== "error"))
@@ -329,9 +361,26 @@ async function handleStoredChat(req, res, options = {}) {
     if (selection.error) throw new ConversationError(400, selection.error);
     const store = options.store || await getConversationStore();
     const owner = getOwner(req, res);
-    accepted = await store.begin(owner, body.chatId, body, Math.min(GENERATION_TIMEOUT_MS, config.timeoutMs + 45000));
+    accepted = await store.begin(owner, body.chatId, body);
     const { reply, previous, revision, updated } = accepted;
     req.body = { messages: conversationContext(previous), model: selection.requestedModel, effort: selection.effort };
+    let savingProgress = false;
+    let progressQueued = false;
+    function checkpoint() {
+      if (finalized || reply.status !== "streaming" || typeof store.saveProgress !== "function") return;
+      if (savingProgress) {
+        progressQueued = true;
+        return;
+      }
+      savingProgress = true;
+      Promise.resolve(store.saveProgress(owner, body.chatId, reply)).catch(() => {}).finally(() => {
+        savingProgress = false;
+        if (progressQueued) {
+          progressQueued = false;
+          checkpoint();
+        }
+      });
+    }
     finish = async (event, data) => {
       if (finalized) return;
       if (event === "done") {
@@ -350,22 +399,49 @@ async function handleStoredChat(req, res, options = {}) {
       delete reply.activity;
       const saved = await store.finish(owner, body.chatId, reply);
       finalized = true;
-      return saved || {};
+      if (!saved) throw new ConversationError(409, "This response is no longer active.");
+      return saved;
     };
     await handleChatRequest(req, res, {
       ...options.chatOptions,
       config: { ...config, timeoutMs: Math.max(1, config.timeoutMs - (Date.now() - requestStartedAt)) },
       started: { revision, updated },
       onEvent(event, payload) {
-        if (event === "delta") reply.content += payload.text || "";
+        if (event === "delta") {
+          reply.content += payload.text || "";
+          if (reply.activity !== "Responding…") {
+            reply.activity = "Responding…";
+            checkpoint();
+          }
+        }
         if (event === "meta" && payload.autoSelected) reply.model = payload.autoSelected.model;
-        if (event === "rotation") reply.model = payload.toModel;
+        if (event === "retry") {
+          reply.model = payload.model || reply.model;
+          reply.activity = payload.status === 429
+            ? "Rate limited · waiting to retry…"
+            : "Model busy · retrying…";
+          checkpoint();
+        }
+        if (event === "rotation") {
+          reply.model = payload.toModel;
+          reply.activity = payload.toModel && payload.toModel !== payload.fromModel
+            ? `Switching to ${formatModelDisplayName(payload.toModel)}…`
+            : "Switching API route…";
+          checkpoint();
+        }
         if (event === "model") {
           reply.model = payload.model;
           reply.effort = payload.effort;
+          reply.activity = "Thinking…";
+          checkpoint();
         }
-        if (event === "steps") reply.steps = payload.steps;
+        if (event === "thinking") reply.activity = "Thinking…";
+        if (event === "steps") {
+          reply.steps = payload.steps;
+          reply.activity = "Working…";
+        }
       },
+      onHeartbeat: checkpoint,
       onFinish: finish
     });
   } catch (error) {

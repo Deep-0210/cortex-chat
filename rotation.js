@@ -3,6 +3,7 @@
  */
 
 const DEFAULT_COOLDOWN_MS = 60_000;
+const MODEL_OVERLOAD_COOLDOWN_MS = 2_500;
 const MODEL_UNAVAILABLE_COOLDOWN_MS = 30 * 60_000;
 
 function isGoogleApiKey(key) {
@@ -228,7 +229,14 @@ class RotationPool {
     return false;
   }
 
-  markFailure(keyIndex, model, { cooldownMs = DEFAULT_COOLDOWN_MS, disableKey = false, disableModel = false } = {}, now = Date.now()) {
+  markModelOverload(model, cooldownMs = MODEL_OVERLOAD_COOLDOWN_MS, now = Date.now()) {
+    if (!model) return;
+    const duration = Number.isFinite(cooldownMs) && cooldownMs > 0 ? cooldownMs : MODEL_OVERLOAD_COOLDOWN_MS;
+    const until = Math.max(this.modelCooldowns.get(model) || 0, now + duration);
+    this.modelCooldowns.set(model, until);
+  }
+
+  markFailure(keyIndex, model, { cooldownMs = DEFAULT_COOLDOWN_MS, modelCooldownMs = 0, disableKey = false, disableModel = false } = {}, now = Date.now()) {
     if (disableKey) {
       this.disabledKeys.add(keyIndex);
       return;
@@ -237,29 +245,41 @@ class RotationPool {
       this.modelCooldowns.set(model, now + MODEL_UNAVAILABLE_COOLDOWN_MS);
       return;
     }
+    if (modelCooldownMs > 0) {
+      this.markModelOverload(model, modelCooldownMs, now);
+      return;
+    }
     const duration = Number.isFinite(cooldownMs) && cooldownMs > 0 ? cooldownMs : DEFAULT_COOLDOWN_MS;
-    this.pairCooldowns.set(this.pairKey(keyIndex, model), now + duration);
+    const key = this.pairKey(keyIndex, model);
+    this.pairCooldowns.set(key, Math.max(this.pairCooldowns.get(key) || 0, now + duration));
   }
 
   /**
    * Pick the next available (keyIndex, model) pair:
-   * 1. Prefer the active model across all non-cooling keys (starting from activeKeyIndex).
+   * 1. Prefer the active model (or preferredModel) across all non-cooling keys (starting from activeKeyIndex).
    * 2. If all keys are cooling/disabled on the active model, switch to the next model starting from key #1.
    * Returns null if every (key, model) pair is currently cooling or disabled.
    */
-  selectNextAvailable(now = Date.now(), allowedModels = this.models) {
+  selectNextAvailable(now = Date.now(), allowedModels = this.models, options = {}) {
     if (!this.keys.length || !this.models.length) return null;
+    const { preferredModel = null, excludedPairs = null, excludedModels = null, updateActive = true } = options;
+    const preferredIdx = preferredModel ? this.models.indexOf(preferredModel) : -1;
+    const startModelIndex = preferredIdx !== -1 ? preferredIdx : this.activeModelIndex;
 
     for (let mOffset = 0; mOffset < this.models.length; mOffset++) {
-      const mIdx = (this.activeModelIndex + mOffset) % this.models.length;
+      const mIdx = (startModelIndex + mOffset) % this.models.length;
       const model = this.models[mIdx];
       if (!allowedModels.includes(model)) continue;
+      if (excludedModels?.has?.(model)) continue;
       const startKey = mOffset === 0 ? this.activeKeyIndex : 0;
       for (let kOffset = 0; kOffset < this.keys.length; kOffset++) {
         const kIdx = (startKey + kOffset) % this.keys.length;
+        if (excludedPairs?.has?.(this.pairKey(kIdx, model))) continue;
         if (!this.isPairCooling(kIdx, model, now)) {
-          this.activeKeyIndex = kIdx;
-          this.activeModelIndex = mIdx;
+          if (updateActive !== false) {
+            this.activeKeyIndex = kIdx;
+            this.activeModelIndex = mIdx;
+          }
           return {
             keyIndex: kIdx,
             apiKey: this.keys[kIdx],
@@ -273,12 +293,14 @@ class RotationPool {
   }
 
   /**
-   * When all candidates are cooling, return the soonest wait in ms (or null if all keys are disabled).
+   * When all candidates are cooling, return the soonest wait in ms (or null if all keys/models are disabled).
    */
-  getSoonestWaitMs(now = Date.now()) {
+  getSoonestWaitMs(now = Date.now(), allowedModels = this.models) {
+    if (!this.keys.length || !this.models.length) return null;
     let soonest = Infinity;
     for (let mIdx = 0; mIdx < this.models.length; mIdx++) {
       const model = this.models[mIdx];
+      if (Array.isArray(allowedModels) && !allowedModels.includes(model)) continue;
       const modelUntil = this.modelCooldowns.get(model) || 0;
       for (let kIdx = 0; kIdx < this.keys.length; kIdx++) {
         if (this.disabledKeys.has(kIdx)) continue;
@@ -354,6 +376,7 @@ class RotationPool {
 
 module.exports = {
   DEFAULT_COOLDOWN_MS,
+  MODEL_OVERLOAD_COOLDOWN_MS,
   MODEL_UNAVAILABLE_COOLDOWN_MS,
   isGoogleApiKey,
   maskApiKey,
