@@ -20,10 +20,23 @@ const SUGGESTIONS = [
 ];
 const EFFORT_OPTIONS = [
   { value: "none", label: "Default", icon: "settings", description: "Use the model's default" },
-  { value: "low", label: "Quick", icon: "bolt", description: "Fast, everyday responses" },
-  { value: "medium", label: "Balanced", icon: "layers", description: "More reasoning for tricky questions" },
-  { value: "high", label: "Deep thinking", icon: "network", description: "More reasoning for complex tasks" }
+  { value: "minimal", label: "Minimal", icon: "bolt", description: "Lowest available thinking level" },
+  { value: "low", label: "Quick", icon: "bolt", description: "Low reasoning effort for faster replies" },
+  { value: "medium", label: "Balanced", icon: "layers", description: "Medium reasoning effort" },
+  { value: "high", label: "Deep thinking", icon: "network", description: "High reasoning effort for complex tasks" },
+  { value: "xhigh", label: "Maximum", icon: "network", description: "Extra-high reasoning effort" }
 ];
+const STANDARD_EFFORTS = ["none", "low", "medium", "high"];
+
+function availableEfforts(model, health) {
+  return (model === "auto" ? health?.autoEfforts : health?.modelDetails?.[model]?.efforts) || STANDARD_EFFORTS;
+}
+
+function compatibleEffort(effort, model, health) {
+  const available = availableEfforts(model, health);
+  if (available.includes(effort)) return effort;
+  return effort === "xhigh" ? "high" : "low";
+}
 const THEME_OPTIONS = [
   { value: "system", label: "System", icon: "monitor" },
   { value: "light", label: "Light", icon: "sun" },
@@ -121,8 +134,10 @@ export default function ChatWorkspace({ author }) {
     .map((option) => ({
       value: option,
       label: option === "auto" ? "Auto" : option,
-      ...(option === "auto" ? { description: "Choose a model automatically" } : {})
+      description: option === "auto" ? "Choose a model for the task and reasoning level" : health?.modelDetails?.[option]?.description
     }));
+  const effortOptions = EFFORT_OPTIONS.filter((option) => availableEfforts(model, health).includes(option.value));
+  const selectedEffort = compatibleEffort(effort, model, health);
 
   function notify(message) {
     setToast(message);
@@ -196,7 +211,7 @@ export default function ChatWorkspace({ author }) {
       }
       if (!preferences.current.effort) {
         const defaultEffort = result.defaultEffort === "off" ? "none" : result.defaultEffort;
-        setEffort(["none", "low", "medium", "high"].includes(defaultEffort) ? defaultEffort : "low");
+        setEffort(EFFORT_OPTIONS.some((option) => option.value === defaultEffort) ? defaultEffort : "low");
       }
     } catch {
       setHealth({ error: "Could not reach the chat API" });
@@ -208,7 +223,7 @@ export default function ChatWorkspace({ author }) {
       const savedPreferences = JSON.parse(localStorage.getItem(PREFERENCES_KEY) || "{}");
       preferences.current = savedPreferences;
       if (savedPreferences.model) setModel(savedPreferences.model);
-      if (["none", "low", "medium", "high"].includes(savedPreferences.effort)) setEffort(savedPreferences.effort);
+      if (EFFORT_OPTIONS.some((option) => option.value === savedPreferences.effort)) setEffort(savedPreferences.effort);
       if (["light", "dark", "system"].includes(savedPreferences.theme)) setTheme(savedPreferences.theme);
       setCollapsed(Boolean(savedPreferences.collapsed));
     } catch {
@@ -536,7 +551,7 @@ export default function ChatWorkspace({ author }) {
     let accepted = false;
     let saved = false;
     try {
-      await streamChat({ chatId, revision: original.revision, replyId, ...operation }, model, effort, controller.signal, (event, payload) => {
+      await streamChat({ chatId, revision: original.revision, replyId, ...operation }, model, selectedEffort, controller.signal, (event, payload) => {
         if (event === "chat") {
           accepted = true;
           updateChat(chatId, (item) => ({ ...item, revision: payload.revision, updated: payload.updated }));
@@ -550,14 +565,18 @@ export default function ChatWorkspace({ author }) {
           if (event === "delta") return { content: message.content + (payload.text || ""), activity: "Responding…" };
           if (event === "thinking") return { activity: "Thinking…" };
           if (event === "meta" && payload.autoSelected) return { model: payload.autoSelected.model, activity: "Thinking…" };
+          if (event === "model") return { model: payload.model, effort: payload.effort, activity: "Thinking…" };
           if (event === "rotation") return { model: payload.toModel, activity: "Switching API route…" };
           if (event === "steps" && Array.isArray(payload.steps)) return { steps: payload.steps, activity: "Working…" };
           if (event === "done") return {
             status: message.content ? "complete" : "error",
             error: message.content ? undefined : "No answer was returned. Try regenerating the response.",
             model: payload.model || message.model,
+            effort: payload.effort || message.effort,
             elapsedMs: payload.elapsedMs,
-            tokens: payload.usage?.hasReportedUsage ? payload.usage.totalTokens : undefined
+            tokens: payload.usage?.hasReportedUsage ? payload.usage.totalTokens : undefined,
+            reasoningTokens: payload.usage?.reasoningTokens,
+            reasoningTokensEstimated: payload.usage?.reasoningTokensEstimated
           };
           return {};
         });
@@ -693,7 +712,13 @@ export default function ChatWorkspace({ author }) {
           <div className="topbar-left">
             <IconButton id="openSidebar" icon="panel" label="Open sidebar" onClick={openSidebar} />
             <SelectMenu className="model-picker" prefix="Cortex" label="Select model" value={model} options={modelOptions}
-              onChange={(value) => { preferences.current.model = value; setModel(value); }} />
+              onChange={(value) => {
+                const nextEffort = compatibleEffort(effort, value, health);
+                preferences.current.model = value;
+                preferences.current.effort = nextEffort;
+                setModel(value);
+                setEffort(nextEffort);
+              }} />
           </div>
           <div className="topbar-right">
             <span className="local-label">Personal workspace</span>
@@ -736,7 +761,7 @@ export default function ChatWorkspace({ author }) {
                 <div className="composer-tools">
                   <IconButton className="attach-button" icon="clip" label="Attach a text or code file" disabled={readingFiles} onClick={() => fileRef.current.click()} />
                   <input type="file" ref={fileRef} multiple accept="text/*,.md,.json,.js,.ts,.jsx,.tsx,.py,.csv,.html,.css,.xml,.yaml,.yml,.sql,.sh,.ps1,.java,.c,.cpp,.rs,.go,.log" hidden onChange={(event) => addFiles(Array.from(event.target.files))} />
-                  <SelectMenu className="effort-picker" label="Reasoning effort" value={effort} options={EFFORT_OPTIONS} placement="top"
+                  <SelectMenu className="effort-picker" label="Reasoning effort" value={selectedEffort} options={effortOptions} placement="top"
                     onChange={(value) => { preferences.current.effort = value; setEffort(value); }} />
                 </div>
                 <button className="send-button" type="submit" title={busy ? "Stop generating" : "Send message"} aria-label={busy ? "Stop generating" : "Send message"} disabled={busy ? !ownBusy : Boolean(composerDisabled || (!prompt.trim() && !files.length) || readingFiles)}><Icon name={busy ? "stop" : "arrow"} /></button>

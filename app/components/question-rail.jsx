@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 function questionText(question) {
   return question.content.trim() || (question.files?.length
@@ -15,10 +15,20 @@ export default function QuestionRail({ questions, activeId, onSelect }) {
   const markerRefs = useRef(new Map());
   const [hoveredId, setHoveredId] = useState(null);
   const [focusedId, setFocusedId] = useState(null);
-  const previewId = hoveredId || focusedId;
+  const [tappedId, setTappedId] = useState(null);
+  const previewId = hoveredId || tappedId || focusedId;
   const previewIndex = questions.findIndex((question) => question.id === previewId);
   const fullPreview = previewIndex >= 0 ? questionText(questions[previewIndex]) : "";
   const previewText = fullPreview.length > 420 ? fullPreview.slice(0, 420) + "…" : fullPreview;
+
+  useEffect(() => {
+    if (!tappedId) return;
+    function dismissPreview(event) {
+      if (!railRef.current?.contains(event.target)) setTappedId(null);
+    }
+    document.addEventListener("pointerdown", dismissPreview);
+    return () => document.removeEventListener("pointerdown", dismissPreview);
+  }, [tappedId]);
 
   useLayoutEffect(() => {
     const marker = markerRefs.current.get(activeId);
@@ -79,11 +89,25 @@ export default function QuestionRail({ questions, activeId, onSelect }) {
               aria-current={question.id === activeId ? "location" : undefined}
               aria-controls={"question-" + question.id}
               onPointerEnter={(event) => {
-                if (event.pointerType !== "touch") setHoveredId(question.id);
+                if (event.pointerType !== "touch") {
+                  setTappedId(null);
+                  setHoveredId(question.id);
+                }
               }}
+              onPointerDown={(event) => {
+                if (event.pointerType === "touch") {
+                  setHoveredId(null);
+                  setFocusedId(null);
+                  setTappedId(question.id);
+                }
+              }}
+              onPointerCancel={() => setTappedId(null)}
               onPointerLeave={() => setHoveredId(null)}
               onFocus={(event) => {
-                if (event.currentTarget.matches(":focus-visible")) setFocusedId(question.id);
+                if (event.currentTarget.matches(":focus-visible")) {
+                  setTappedId(null);
+                  setFocusedId(question.id);
+                }
               }}
               onBlur={() => setFocusedId(null)}
               onClick={() => onSelect(question.id)}

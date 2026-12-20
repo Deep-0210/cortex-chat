@@ -53,7 +53,7 @@ test("MongoDB stores streamed chats, supports URLs and search, and isolates brow
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     res.write('data: {"choices":[{"delta":{"content":"A database-backed reply"}}]}\n\n');
     if (body.messages.at(-1).content === "Stop this response") return;
-    res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20,"completion_tokens_details":{"reasoning_tokens":4}}}\n\ndata: [DONE]\n\n');
   });
   await listen(provider);
   t.after(() => { provider.closeAllConnections(); provider.close(); });
@@ -90,7 +90,7 @@ test("MongoDB stores streamed chats, supports URLs and search, and isolates brow
   assert.equal((await created.json()).chat.revision, 0);
   const userMessage = { id: randomUUID(), role: "user", content: "Remember the blue umbrella.", files: [] };
   const generated = await request("/api/chat", "POST", {
-    chatId: id, revision: 0, replyId: randomUUID(), operation: "append", message: userMessage
+    chatId: id, revision: 0, replyId: randomUUID(), operation: "append", message: userMessage, effort: "high"
   });
   assert.equal(generated.status, 200);
   assert.match(await generated.text(), /A database-backed reply/);
@@ -98,6 +98,8 @@ test("MongoDB stores streamed chats, supports URLs and search, and isolates brow
   assert.equal(stored.messages.length, 2);
   assert.equal(stored.messages[1].status, "complete");
   assert.equal(stored.messages[1].content, "A database-backed reply");
+  assert.equal(stored.messages[1].effort, "high");
+  assert.equal(stored.messages[1].reasoningTokens, 4);
   assert.equal(stored.revision, 2);
 
   const search = await request("/api/conversations?q=blue%20umbrella");

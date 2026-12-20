@@ -31,7 +31,9 @@ export async function streamChat(request, model, effort, signal, onEvent) {
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    const error = new Error(data.error || "Request failed (HTTP " + response.status + ").");
+    const error = new Error(data.error || (response.status === 504
+      ? "The deployment reached its request time limit. Try a lower reasoning level or a shorter prompt."
+      : "Request failed (HTTP " + response.status + ")."));
     error.status = response.status;
     throw error;
   }

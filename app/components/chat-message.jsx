@@ -39,8 +39,11 @@ export function AttachmentChip({ name, onRemove }) {
 function formatMetrics(message) {
   const details = [];
   if (message.model) details.push(message.model);
+  const effortLabels = { none: "Default", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra-high" };
+  if (effortLabels[message.effort]) details.push(effortLabels[message.effort] + " reasoning");
   if (Number.isFinite(message.elapsedMs)) details.push((message.elapsedMs / 1000).toFixed(1) + "s");
   if (message.tokens) details.push(Number(message.tokens).toLocaleString() + " tokens");
+  if (Number.isFinite(message.reasoningTokens)) details.push((message.reasoningTokensEstimated ? "≈" : "") + message.reasoningTokens.toLocaleString() + " thinking tokens");
   return details.join(" · ");
 }
 
