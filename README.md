@@ -1,4 +1,4 @@
-# <img src="app/icon.svg" width="32" height="32" alt=""> Cortex CLI
+# <img src="app/icon.svg" width="32" height="32" alt=""> Cortex Chat
 
 > A standalone autonomous terminal AI engineering assistant and a Next.js conversational web app. Connects to Google Gemini and OpenAI-compatible endpoints such as FreeLLMAPI, LM Studio, Ollama, vLLM, or OpenAI.
 
@@ -42,8 +42,8 @@ Cortex has two ways to use the same repository. Run the terminal assistant for l
 Use Node.js 20.9 or newer for the web app.
 
 ```bash
-git clone https://github.com/Deep-0210/cortex-cli.git
-cd cortex-cli
+git clone https://github.com/Deep-0210/cortex-chat.git
+cd cortex-chat
 npm install
 ```
 
@@ -101,8 +101,8 @@ The terminal assistant runs directly on Node.js 18 or newer and needs no depende
 ### 2. Setup
 Clone the repository:
 ```bash
-git clone https://github.com/Deep-0210/cortex-cli.git
-cd cortex-cli
+git clone https://github.com/Deep-0210/cortex-chat.git
+cd cortex-chat
 ```
 
 Create a `.env` configuration file in the root folder (or copy from `.env.example`):
